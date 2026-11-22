@@ -38,6 +38,10 @@
 #include "rmw_fastrtps_cpp/get_subscriber.hpp"
 #include "rmw_fastrtps_cpp/get_publisher.hpp"
 #include "rmw_fastrtps_shared_cpp/TypeSupport.hpp"
+#include "rmw_fastrtps_shared_cpp/custom_client_info.hpp"
+#include "rmw_fastrtps_shared_cpp/custom_publisher_info.hpp"
+#include "rmw_fastrtps_shared_cpp/custom_service_info.hpp"
+#include "rmw_fastrtps_shared_cpp/loan_manager.hpp"
 #include "rmw_fastrtps_shared_cpp/rmw_context_impl.hpp"
 #include "rmw_dds_common/context.hpp"
 #include "xcdr_context.hpp"
@@ -45,6 +49,7 @@
 #include "rosidl_typesupport_xcdr_c/message_type_support.h"
 #include "rosidl_typesupport_xcdr_cpp/message_type_support.hpp"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
+#include "rosidl_typesupport_cpp/service_type_support.hpp"
 #include "rosidl_typesupport_xcdr_cpp_tests/msg/bounded_message.hpp"
 #include "rosidl_typesupport_xcdr_cpp_tests/msg/bounded_variable.hpp"
 #include "rosidl_typesupport_xcdr_cpp_tests/msg/empty.hpp"
@@ -58,6 +63,9 @@
 #include "rosidl_typesupport_xcdr_cpp_tests/msg/views/keyed__region.hpp"
 #include "rosidl_typesupport_xcdr_cpp_tests/msg/views/nested_bounded__region.hpp"
 #include "rosidl_typesupport_xcdr_cpp_tests/msg/views/unbounded_message__region.hpp"
+#include "rosidl_typesupport_xcdr_cpp_tests/srv/views/add_two_ints__region.hpp"
+#include "rosidl_typesupport_xcdr_cpp_tests/srv/views/view_fields__region.hpp"
+#include "rosidl_typesupport_xcdr_cpp_tests/srv/add_two_ints.hpp"
 #include "test_msgs/msg/strings.h"
 
 class TestTakeSerialized : public ::testing::Test
@@ -96,6 +104,423 @@ protected:
   rmw_context_t context{rmw_get_zero_initialized_context()};
   rmw_node_t * node{nullptr};
 };
+
+TEST_F(TestTakeSerialized, create_context_service_endpoints) {
+  using Service = rosidl_typesupport_xcdr_cpp_tests::srv::views::RegionAddTwoInts;
+  auto ts = rosidl_typesupport_cpp::get_service_type_support_handle<Service>();
+  auto client = rmw_create_client_with_context(
+    node, ts, nullptr, nullptr, "/context_service", &rmw_qos_profile_services_default);
+  ASSERT_NE(nullptr, client) << rmw_get_error_string().str;
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, client)) << rmw_get_error_string().str;
+  });
+  auto service = rmw_create_service_with_context(
+    node, ts, nullptr, nullptr, "/context_service", &rmw_qos_profile_services_default);
+  ASSERT_NE(nullptr, service) << rmw_get_error_string().str;
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, service)) << rmw_get_error_string().str;
+}
+
+TEST_F(TestTakeSerialized, context_service_rejects_null_type_hashes) {
+  using Service = rosidl_typesupport_xcdr_cpp_tests::srv::views::RegionAddTwoInts;
+  auto original = rosidl_typesupport_cpp::get_service_type_support_handle<Service>();
+  auto support = *original;
+  auto request = *original->request_typesupport;
+  auto response = *original->response_typesupport;
+  support.request_typesupport = &request;
+  support.response_typesupport = &response;
+  auto missing_service_hash =
+    [](const rosidl_service_type_support_t *) -> const rosidl_type_hash_t * {
+      return nullptr;
+    };
+  auto missing_message_hash =
+    [](const rosidl_message_type_support_t *) -> const rosidl_type_hash_t * {
+      return nullptr;
+    };
+  for (int missing = 0; missing < 3; ++missing) {
+    support.get_type_hash_func = missing == 0 ? missing_service_hash : original->get_type_hash_func;
+    request.get_type_hash_func =
+      missing == 1 ? missing_message_hash : original->request_typesupport->get_type_hash_func;
+    response.get_type_hash_func =
+      missing == 2 ? missing_message_hash : original->response_typesupport->get_type_hash_func;
+    EXPECT_EQ(nullptr, rmw_create_client_with_context(
+        node, &support, nullptr, nullptr, "/invalid_context", &rmw_qos_profile_services_default));
+    rmw_reset_error();
+    EXPECT_EQ(nullptr, rmw_create_service_with_context(
+        node, &support, nullptr, nullptr, "/invalid_context", &rmw_qos_profile_services_default));
+    rmw_reset_error();
+  }
+}
+
+TEST_F(TestTakeSerialized, context_service_round_trip) {
+  using Service = rosidl_typesupport_xcdr_cpp_tests::srv::views::RegionAddTwoInts;
+  auto ts = rosidl_typesupport_cpp::get_service_type_support_handle<Service>();
+  auto client = rmw_create_client_with_context(
+    node, ts, nullptr, nullptr, "/context_round_trip", &rmw_qos_profile_services_default);
+  ASSERT_NE(nullptr, client) << rmw_get_error_string().str;
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, client)) << rmw_get_error_string().str;
+  });
+  auto service = rmw_create_service_with_context(
+    node, ts, nullptr, nullptr, "/context_round_trip", &rmw_qos_profile_services_default);
+  ASSERT_NE(nullptr, service) << rmw_get_error_string().str;
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, service)) << rmw_get_error_string().str;
+  });
+  bool available = false;
+  for (int i = 0; i < 100 && !available; ++i) {
+    ASSERT_EQ(RMW_RET_OK, rmw_service_server_is_available(node, client, &available));
+    if (!available) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  ASSERT_TRUE(available);
+  void * request = nullptr;
+  ASSERT_EQ(RMW_RET_OK, rmw_borrow_loaned_request(client, nullptr, &request))
+    << rmw_get_error_string().str;
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    if (request) {
+      EXPECT_EQ(RMW_RET_OK, rmw_return_loaned_request_from_client(client, &request));
+    }
+  });
+  EXPECT_EQ(RMW_RET_INVALID_ARGUMENT, rmw_destroy_client(node, client));
+  rmw_reset_error();
+  auto * request_view = static_cast<Service::Request *>(request);
+  request_view->a() = 11;
+  request_view->b() = 31;
+  int64_t sequence = 0;
+  ASSERT_EQ(RMW_RET_OK, rmw_send_loaned_request(client, &request, &sequence))
+    << rmw_get_error_string().str;
+  EXPECT_EQ(nullptr, request);
+  bool taken = false;
+  void * received = nullptr;
+  rmw_service_info_t header{};
+  for (int i = 0; i < 100 && !taken; ++i) {
+    ASSERT_EQ(RMW_RET_OK, rmw_take_loaned_request(service, nullptr, &header, &received, &taken))
+      << rmw_get_error_string().str;
+    if (!taken) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  ASSERT_TRUE(taken);
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    if (received) {
+      EXPECT_EQ(RMW_RET_OK, rmw_return_loaned_request_from_service(service, &received));
+    }
+  });
+  EXPECT_EQ(RMW_RET_INVALID_ARGUMENT, rmw_destroy_service(node, service));
+  rmw_reset_error();
+  EXPECT_EQ(sequence, header.request_id.sequence_number);
+  auto * received_view = static_cast<Service::Request *>(received);
+  EXPECT_EQ(11, received_view->a());
+  EXPECT_EQ(31, received_view->b());
+  ASSERT_EQ(RMW_RET_OK, rmw_return_loaned_request_from_service(service, &received));
+  EXPECT_EQ(nullptr, received);
+  void * response = nullptr;
+  ASSERT_EQ(RMW_RET_OK, rmw_borrow_loaned_response(service, nullptr, &response))
+    << rmw_get_error_string().str;
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    if (response) {
+      EXPECT_EQ(RMW_RET_OK, rmw_return_loaned_response_from_service(service, &response));
+    }
+  });
+  EXPECT_EQ(RMW_RET_INVALID_ARGUMENT, rmw_destroy_service(node, service));
+  rmw_reset_error();
+  static_cast<Service::Response *>(response)->sum() = 42;
+  ASSERT_EQ(RMW_RET_OK, rmw_send_loaned_response(service, &header.request_id, &response))
+    << rmw_get_error_string().str;
+  EXPECT_EQ(nullptr, response);
+  taken = false;
+  void * received_response = nullptr;
+  rmw_service_info_t response_header{};
+  for (int i = 0; i < 100 && !taken; ++i) {
+    ASSERT_EQ(RMW_RET_OK,
+      rmw_take_loaned_response(client, nullptr, &response_header, &received_response, &taken))
+      << rmw_get_error_string().str;
+    if (!taken) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  ASSERT_TRUE(taken);
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    if (received_response) {
+      EXPECT_EQ(RMW_RET_OK, rmw_return_loaned_response_from_client(client, &received_response));
+    }
+  });
+  EXPECT_EQ(RMW_RET_INVALID_ARGUMENT, rmw_destroy_client(node, client));
+  rmw_reset_error();
+  EXPECT_EQ(sequence, response_header.request_id.sequence_number);
+  EXPECT_EQ(42, static_cast<Service::Response *>(received_response)->sum());
+  ASSERT_EQ(RMW_RET_OK, rmw_return_loaned_response_from_client(client, &received_response));
+  EXPECT_EQ(nullptr, received_response);
+}
+
+TEST_F(TestTakeSerialized, failed_service_loan_cleanup_is_retained_and_retried) {
+  using Service = rosidl_typesupport_xcdr_cpp_tests::srv::views::RegionAddTwoInts;
+  auto ts = rosidl_typesupport_cpp::get_service_type_support_handle<Service>();
+  auto client = rmw_create_client_with_context(
+    node, ts, nullptr, nullptr, "/service_cleanup_retry", &rmw_qos_profile_services_default);
+  ASSERT_NE(nullptr, client) << rmw_get_error_string().str;
+  auto service = rmw_create_service_with_context(
+    node, ts, nullptr, nullptr, "/service_cleanup_retry", &rmw_qos_profile_services_default);
+  ASSERT_NE(nullptr, service) << rmw_get_error_string().str;
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    if (service) {
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, service)) << rmw_get_error_string().str;
+    }
+    if (client) {
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, client)) << rmw_get_error_string().str;
+    }
+  });
+  auto * client_info = static_cast<CustomClientInfo *>(client->data);
+  auto * service_info = static_cast<CustomServiceInfo *>(service->data);
+  bool available = false;
+  for (int i = 0; i < 100 && !available; ++i) {
+    ASSERT_EQ(RMW_RET_OK, rmw_service_server_is_available(node, client, &available));
+    if (!available) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  ASSERT_TRUE(available);
+  void * request = nullptr;
+  ASSERT_EQ(RMW_RET_OK, rmw_borrow_loaned_request(client, nullptr, &request));
+  auto * writer = client_info->writer_loans_->data_writer_;
+  client_info->writer_loans_->data_writer_ = service_info->response_writer_;
+  auto ret = rmw_return_loaned_request_from_client(client, &request);
+  rmw_reset_error();
+  auto destroy_ret = rmw_destroy_client(node, client);
+  if (destroy_ret == RMW_RET_OK) {
+    client = nullptr;
+    FAIL() << "Client destroyed with an unreturned writer loan";
+  }
+  client_info->writer_loans_->data_writer_ = writer;
+  EXPECT_EQ(RMW_RET_ERROR, ret);
+  EXPECT_EQ(RMW_RET_INVALID_ARGUMENT, destroy_ret);
+  EXPECT_EQ(nullptr, request);
+  rmw_reset_error();
+  ASSERT_EQ(1u, client_info->writer_loans_->xcdr_loans_.size());
+  EXPECT_EQ(XcdrPublisherLoan::State::pending,
+    client_info->writer_loans_->xcdr_loans_.front().state);
+
+  ASSERT_EQ(RMW_RET_OK, rmw_borrow_loaned_request(client, nullptr, &request));
+  int64_t sequence = 0;
+  ASSERT_EQ(RMW_RET_OK, rmw_send_loaned_request(client, &request, &sequence));
+  bool taken = false;
+  void * received = nullptr;
+  rmw_service_info_t header{};
+  for (int i = 0; i < 100 && !taken; ++i) {
+    ASSERT_EQ(RMW_RET_OK, rmw_take_loaned_request(service, nullptr, &header, &received, &taken));
+    if (!taken) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  ASSERT_TRUE(taken);
+  auto * reader = service_info->request_reader_;
+  service_info->request_reader_ = client_info->response_reader_;
+  ret = rmw_return_loaned_request_from_service(service, &received);
+  rmw_reset_error();
+  destroy_ret = rmw_destroy_service(node, service);
+  if (destroy_ret == RMW_RET_OK) {
+    service = nullptr;
+    FAIL() << "Service destroyed with an unreturned reader loan";
+  }
+  service_info->request_reader_ = reader;
+  EXPECT_EQ(RMW_RET_ERROR, ret);
+  EXPECT_EQ(RMW_RET_INVALID_ARGUMENT, destroy_ret);
+  EXPECT_EQ(nullptr, received);
+  rmw_reset_error();
+  EXPECT_FALSE(service_info->reader_loans_->empty());
+}
+
+TEST_F(TestTakeSerialized, context_service_interoperates_with_ordinary_endpoints) {
+  using Region = rosidl_typesupport_xcdr_cpp_tests::srv::views::RegionAddTwoInts;
+  using Plain = rosidl_typesupport_xcdr_cpp_tests::srv::AddTwoInts;
+  auto region_ts = rosidl_typesupport_cpp::get_service_type_support_handle<Region>();
+  auto plain_ts = rosidl_typesupport_cpp::get_service_type_support_handle<Plain>();
+  for (bool region_client : {false, true}) {
+    for (bool client_first : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "region_client=" << region_client <<
+        " client_first=" << client_first);
+      rmw_client_t * client = nullptr;
+      rmw_service_t * service = nullptr;
+      auto create_client = [&]() {
+          client = region_client ?
+            rmw_create_client_with_context(
+            node, region_ts, nullptr, nullptr, "/service_interop",
+          &rmw_qos_profile_services_default) :
+            rmw_create_client(
+            node, plain_ts, "/service_interop", &rmw_qos_profile_services_default);
+        };
+      auto create_service = [&]() {
+          service = region_client ?
+            rmw_create_service(
+            node, plain_ts, "/service_interop", &rmw_qos_profile_services_default) :
+            rmw_create_service_with_context(
+            node, region_ts, nullptr, nullptr, "/service_interop",
+          &rmw_qos_profile_services_default);
+        };
+      if (client_first) {
+        create_client();
+        ASSERT_NE(nullptr, client) << rmw_get_error_string().str;
+        create_service();
+      } else {
+        create_service();
+        ASSERT_NE(nullptr, service) << rmw_get_error_string().str;
+        create_client();
+      }
+      OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+      {
+        if (service) {
+          EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, service)) << rmw_get_error_string().str;
+        }
+        if (client) {
+          EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, client)) << rmw_get_error_string().str;
+        }
+      });
+      ASSERT_NE(nullptr, client) << rmw_get_error_string().str;
+      ASSERT_NE(nullptr, service) << rmw_get_error_string().str;
+      bool available = false;
+      for (int i = 0; i < 100 && !available; ++i) {
+        ASSERT_EQ(RMW_RET_OK, rmw_service_server_is_available(node, client, &available));
+        if (!available) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+      }
+      ASSERT_TRUE(available);
+      int64_t sequence = 0;
+      if (region_client) {
+        void * loan = nullptr;
+        ASSERT_EQ(RMW_RET_OK, rmw_borrow_loaned_request(client, nullptr, &loan))
+          << rmw_get_error_string().str;
+        auto * view = static_cast<Region::Request *>(loan);
+        view->a() = 11;
+        view->b() = 31;
+        ASSERT_EQ(RMW_RET_OK, rmw_send_loaned_request(client, &loan, &sequence))
+          << rmw_get_error_string().str;
+        EXPECT_EQ(nullptr, loan);
+      } else {
+        Plain::Request request;
+        request.a = 11;
+        request.b = 31;
+        ASSERT_EQ(RMW_RET_OK, rmw_send_request(client, &request, &sequence))
+          << rmw_get_error_string().str;
+      }
+      rmw_service_info_t header{};
+      Plain::Request request;
+      void * request_loan = nullptr;
+      bool taken = false;
+      for (int i = 0; i < 100 && !taken; ++i) {
+        auto ret = region_client ?
+          rmw_take_request(service, &header, &request, &taken) :
+          rmw_take_loaned_request(service, nullptr, &header, &request_loan, &taken);
+        ASSERT_EQ(RMW_RET_OK, ret) << rmw_get_error_string().str;
+        if (!taken) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+      }
+      ASSERT_TRUE(taken);
+      EXPECT_EQ(sequence, header.request_id.sequence_number);
+      if (region_client) {
+        EXPECT_EQ(11, request.a);
+        EXPECT_EQ(31, request.b);
+        Plain::Response response;
+        response.sum = 42;
+        ASSERT_EQ(RMW_RET_OK, rmw_send_response(service, &header.request_id, &response))
+          << rmw_get_error_string().str;
+      } else {
+        auto * view = static_cast<Region::Request *>(request_loan);
+        EXPECT_EQ(11, view->a());
+        EXPECT_EQ(31, view->b());
+        ASSERT_EQ(RMW_RET_OK, rmw_return_loaned_request_from_service(service, &request_loan));
+        void * response = nullptr;
+        ASSERT_EQ(RMW_RET_OK, rmw_borrow_loaned_response(service, nullptr, &response))
+          << rmw_get_error_string().str;
+        static_cast<Region::Response *>(response)->sum() = 42;
+        ASSERT_EQ(RMW_RET_OK, rmw_send_loaned_response(service, &header.request_id, &response))
+          << rmw_get_error_string().str;
+        EXPECT_EQ(nullptr, response);
+      }
+      Plain::Response response;
+      void * response_loan = nullptr;
+      rmw_service_info_t response_header{};
+      taken = false;
+      for (int i = 0; i < 100 && !taken; ++i) {
+        auto ret = region_client ?
+          rmw_take_loaned_response(client, nullptr, &response_header, &response_loan, &taken) :
+          rmw_take_response(client, &response_header, &response, &taken);
+        ASSERT_EQ(RMW_RET_OK, ret) << rmw_get_error_string().str;
+        if (!taken) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+      }
+      ASSERT_TRUE(taken);
+      EXPECT_EQ(sequence, response_header.request_id.sequence_number);
+      if (region_client) {
+        EXPECT_EQ(42, static_cast<Region::Response *>(response_loan)->sum());
+        ASSERT_EQ(RMW_RET_OK, rmw_return_loaned_response_from_client(client, &response_loan));
+      } else {
+        EXPECT_EQ(42, response.sum);
+      }
+    }
+  }
+}
+
+TEST_F(TestTakeSerialized, context_service_loans_enforce_directional_constraints) {
+  using Service = rosidl_typesupport_xcdr_cpp_tests::srv::views::RegionViewFields;
+  auto ts = rosidl_typesupport_cpp::get_service_type_support_handle<Service>();
+  Service::Request::Constraints request_limits;
+  request_limits.name.size = 4;
+  request_limits.numbers.size = 2;
+  Service::Response::Constraints response_limits;
+  response_limits.result.size = 5;
+  rosidl_runtime_c__message_context_t request_context{};
+  request_context.constraints.type_specific = &request_limits;
+  rosidl_runtime_c__message_context_t response_context{};
+  response_context.constraints.type_specific = &response_limits;
+  auto client = rmw_create_client_with_context(
+    node, ts, &request_context, &response_context, "/service_constraints",
+    &rmw_qos_profile_services_default);
+  ASSERT_NE(nullptr, client) << rmw_get_error_string().str;
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, client)) << rmw_get_error_string().str;
+  });
+  auto service = rmw_create_service_with_context(
+    node, ts, &request_context, &response_context, "/service_constraints",
+    &rmw_qos_profile_services_default);
+  ASSERT_NE(nullptr, service) << rmw_get_error_string().str;
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, service)) << rmw_get_error_string().str;
+  });
+  Service::Request::Constraints tighter = request_limits;
+  tighter.name.size = 2;
+  rosidl_runtime_c__message_context_t refinement{};
+  refinement.constraints.type_specific = &tighter;
+  void * request = nullptr;
+  ASSERT_EQ(RMW_RET_OK, rmw_borrow_loaned_request(client, &refinement, &request))
+    << rmw_get_error_string().str;
+  static_cast<Service::Request *>(request)->name() = "abc";
+  int64_t sequence = 0;
+  EXPECT_EQ(RMW_RET_ERROR, rmw_send_loaned_request(client, &request, &sequence));
+  EXPECT_EQ(nullptr, request);
+  rmw_reset_error();
+
+  Service::Response::Constraints looser = response_limits;
+  looser.result.size = 6;
+  refinement.constraints.type_specific = &looser;
+  void * response = nullptr;
+  EXPECT_EQ(RMW_RET_INVALID_ARGUMENT, rmw_borrow_loaned_response(service, &refinement, &response));
+  EXPECT_EQ(nullptr, response);
+  rmw_reset_error();
+}
 
 // Take loops reuse one buffer when they skip a sample, so each payload must replace the last
 TEST_F(TestTakeSerialized, cdr_buffer_takes_each_payload) {

@@ -45,6 +45,12 @@
 
 class ClientListener;
 class ClientPubListener;
+struct CustomPublisherInfo;
+namespace rmw_fastrtps_shared_cpp
+{
+struct LoanManager;
+struct XcdrContext;
+}
 
 typedef struct CustomClientInfo
 {
@@ -54,6 +60,12 @@ typedef struct CustomClientInfo
   const void * response_type_support_impl_{nullptr};
   eprosima::fastdds::dds::DataReader * response_reader_{nullptr};
   eprosima::fastdds::dds::DataWriter * request_writer_{nullptr};
+  eprosima::fastdds::dds::Publisher * publisher_{nullptr};
+  eprosima::fastdds::dds::Subscriber * subscriber_{nullptr};
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> request_context_;
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> response_context_;
+  std::shared_ptr<CustomPublisherInfo> writer_loans_;
+  std::shared_ptr<rmw_fastrtps_shared_cpp::LoanManager> reader_loans_;
 
   std::string request_topic_name_;
   std::string response_topic_name_;

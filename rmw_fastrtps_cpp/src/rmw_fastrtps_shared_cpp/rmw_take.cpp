@@ -29,6 +29,7 @@
 
 #include "rmw_fastrtps_shared_cpp/custom_subscriber_info.hpp"
 #include "rmw_fastrtps_shared_cpp/guid_utils.hpp"
+#include "rmw_fastrtps_shared_cpp/loan_manager.hpp"
 #include "rmw_fastrtps_shared_cpp/rmw_common.hpp"
 #include "rmw_fastrtps_shared_cpp/subscription.hpp"
 #include "rmw_fastrtps_shared_cpp/TypeSupport.hpp"
@@ -475,73 +476,6 @@ __rmw_take_dynamic_message_with_info(
 }
 
 // ----------------- Loans related code ------------------------- //
-
-struct GenericSequence : public eprosima::fastdds::dds::LoanableCollection
-{
-  GenericSequence() = default;
-
-  void resize(
-    size_type /*new_length*/) override
-  {
-    // This kind of collection should only be used with loans
-    throw std::bad_alloc();
-  }
-};
-
-struct LoanManager
-{
-  struct Item
-  {
-    GenericSequence data_seq{};
-    eprosima::fastdds::dds::SampleInfoSeq info_seq{};
-    void * view{nullptr};
-  };
-
-  explicit LoanManager(
-    const eprosima::fastdds::ResourceLimitedContainerConfig & items_cfg)
-  : items(items_cfg)
-  {
-  }
-
-  bool add_item(
-    std::unique_ptr<Item> & item)
-  {
-    std::lock_guard<std::mutex> guard(mtx);
-    try {
-      return items.push_back(std::move(item)) != nullptr;
-    } catch (const std::bad_alloc &) {
-      return false;
-    }
-  }
-
-  std::unique_ptr<Item> erase_item(
-    void * loaned_message)
-  {
-    std::unique_ptr<Item> ret{nullptr};
-
-    std::lock_guard<std::mutex> guard(mtx);
-    for (auto it = items.begin(); it != items.end(); ++it) {
-      if (loaned_message == ((*it)->view ? (*it)->view : (*it)->data_seq.buffer()[0])) {
-        ret = std::move(*it);
-        items.erase(it);
-        break;
-      }
-    }
-
-    return ret;
-  }
-
-  bool empty()
-  {
-    std::lock_guard<std::mutex> guard(mtx);
-    return items.empty();
-  }
-
-private:
-  std::mutex mtx;
-  using ItemVector = eprosima::fastdds::ResourceLimitedVector<std::unique_ptr<Item>>;
-  ItemVector items RCPPUTILS_TSA_GUARDED_BY(mtx);
-};
 
 bool
 __subscription_has_outstanding_loans(const rmw_subscription_t * subscription)

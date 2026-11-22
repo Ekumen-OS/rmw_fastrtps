@@ -34,13 +34,17 @@
 
 #include "rmw_fastrtps_shared_cpp/create_rmw_gid.hpp"
 #include "rmw_fastrtps_shared_cpp/custom_participant_info.hpp"
+#include "rmw_fastrtps_shared_cpp/custom_publisher_info.hpp"
 #include "rmw_fastrtps_shared_cpp/custom_service_info.hpp"
+#include "rmw_fastrtps_shared_cpp/loan_manager.hpp"
 #include "rmw_fastrtps_shared_cpp/namespace_prefix.hpp"
 #include "rmw_fastrtps_shared_cpp/qos.hpp"
 #include "rmw_fastrtps_shared_cpp/rmw_common.hpp"
 #include "rmw_fastrtps_shared_cpp/rmw_context_impl.hpp"
 #include "rmw_fastrtps_shared_cpp/TypeSupport.hpp"
 #include "rmw_fastrtps_shared_cpp/utils.hpp"
+#include "xcdr_publisher.hpp"
+#include "xcdr_service.hpp"
 
 namespace rmw_fastrtps_shared_cpp
 {
@@ -56,6 +60,16 @@ __rmw_destroy_service(
   auto participant_info =
     static_cast<CustomParticipantInfo *>(node->context->impl->participant_info);
   auto info = static_cast<CustomServiceInfo *>(service->data);
+  if (info->writer_loans_) {
+    if (RMW_RET_OK != rmw_fastrtps_cpp::cleanup_xcdr_writer_loans(info->writer_loans_.get())) {
+      return RMW_RET_INVALID_ARGUMENT;
+    }
+    if (info->reader_loans_ && RMW_RET_OK != rmw_fastrtps_cpp::cleanup_xcdr_reader_loans(
+        info->request_reader_, info->reader_loans_.get()))
+    {
+      return RMW_RET_INVALID_ARGUMENT;
+    }
+  }
 
   // Update graph
   rmw_gid_t request_subscriber_gid = rmw_fastrtps_shared_cpp::create_rmw_gid(
@@ -84,7 +98,7 @@ __rmw_destroy_service(
 
     // Delete DataReader
     eprosima::fastdds::dds::ReturnCode_t ret =
-      participant_info->subscriber_->delete_datareader(info->request_reader_);
+      info->subscriber_->delete_datareader(info->request_reader_);
     if (ret != eprosima::fastdds::dds::RETCODE_OK) {
       show_previous_error();
       RMW_SET_ERROR_MSG("Fail in delete datareader");
@@ -99,7 +113,7 @@ __rmw_destroy_service(
     }
 
     // Delete DataWriter
-    ret = participant_info->publisher_->delete_datawriter(info->response_writer_);
+    ret = info->publisher_->delete_datawriter(info->response_writer_);
     if (ret != eprosima::fastdds::dds::RETCODE_OK) {
       show_previous_error();
       RMW_SET_ERROR_MSG("Fail in delete datawriter");
@@ -111,6 +125,23 @@ __rmw_destroy_service(
     if (nullptr != info->pub_listener_) {
       delete info->pub_listener_;
       info->pub_listener_ = nullptr;
+    }
+
+    if (info->request_context_) {
+      if (eprosima::fastdds::dds::RETCODE_OK !=
+        participant_info->participant_->delete_subscriber(info->subscriber_))
+      {
+        show_previous_error();
+        RMW_SET_ERROR_MSG("destroy_service() failed to delete XCDR subscriber");
+        final_ret = RMW_RET_ERROR;
+      }
+      if (eprosima::fastdds::dds::RETCODE_OK !=
+        participant_info->participant_->delete_publisher(info->publisher_))
+      {
+        show_previous_error();
+        RMW_SET_ERROR_MSG("destroy_service() failed to delete XCDR publisher");
+        final_ret = RMW_RET_ERROR;
+      }
     }
 
     // Delete topics and unregister types

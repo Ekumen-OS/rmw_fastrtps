@@ -95,6 +95,7 @@ add_library(rmw_fastrtps_cpp
   src/type_support_common.cpp
   src/xcdr_context.cpp
   src/xcdr_publisher.cpp
+  src/xcdr_service.cpp
   src/rmw_get_endpoint_network_flow.cpp
   src/rmw_fastrtps_shared_cpp/custom_participant_info.cpp
   src/rmw_fastrtps_shared_cpp/custom_publisher_info.cpp

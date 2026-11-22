@@ -25,7 +25,14 @@ rmw_ret_t borrow_xcdr_message(
   CustomPublisherInfo * info, const rosidl_message_type_support_t * type_support,
   const rosidl_runtime_c__message_context_t * context, void ** message);
 
-rmw_ret_t return_xcdr_message(CustomPublisherInfo * info, void * message);
+rmw_ret_t return_xcdr_message(
+  CustomPublisherInfo * info, void * message, bool * consumed = nullptr);
+
+rmw_ret_t prepare_xcdr_message(
+  CustomPublisherInfo * info, void ** message, void ** sample);
+
+rmw_ret_t finish_xcdr_sample(CustomPublisherInfo * info, void * sample, bool sent);
+rmw_ret_t cleanup_xcdr_writer_loans(CustomPublisherInfo * info);
 
 rmw_ret_t publish_xcdr_message(
   const rmw_publisher_t * publisher, CustomPublisherInfo * info, void * message);

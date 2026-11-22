@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <unordered_set>
 #include <unordered_map>
@@ -47,6 +48,12 @@
 
 class ServiceListener;
 class ServicePubListener;
+struct CustomPublisherInfo;
+namespace rmw_fastrtps_shared_cpp
+{
+struct LoanManager;
+struct XcdrContext;
+}
 
 enum class client_present_t
 {
@@ -86,6 +93,12 @@ typedef struct CustomServiceInfo
   const void * response_type_support_impl_{nullptr};
   eprosima::fastdds::dds::DataReader * request_reader_{nullptr};
   eprosima::fastdds::dds::DataWriter * response_writer_{nullptr};
+  eprosima::fastdds::dds::Publisher * publisher_{nullptr};
+  eprosima::fastdds::dds::Subscriber * subscriber_{nullptr};
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> request_context_;
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> response_context_;
+  std::shared_ptr<CustomPublisherInfo> writer_loans_;
+  std::shared_ptr<rmw_fastrtps_shared_cpp::LoanManager> reader_loans_;
 
   eprosima::fastdds::dds::Topic * request_topic_{nullptr};
   eprosima::fastdds::dds::Topic * response_topic_{nullptr};

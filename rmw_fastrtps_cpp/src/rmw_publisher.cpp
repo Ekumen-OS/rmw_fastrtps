@@ -430,9 +430,7 @@ rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
 
   auto info = static_cast<CustomPublisherInfo *>(publisher->data);
   if (info && info->xcdr_context_) {
-    std::lock_guard<std::mutex> lock(info->xcdr_loan_mutex_);
-    if (!info->xcdr_loans_.empty()) {
-      RMW_SET_ERROR_MSG("cannot destroy publisher with outstanding XCDR loans");
+    if (RMW_RET_OK != rmw_fastrtps_cpp::cleanup_xcdr_writer_loans(info)) {
       return RMW_RET_INVALID_ARGUMENT;
     }
   }

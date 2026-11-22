@@ -42,7 +42,9 @@
 
 #include "rmw_fastrtps_shared_cpp/custom_client_info.hpp"
 #include "rmw_fastrtps_shared_cpp/custom_participant_info.hpp"
+#include "rmw_fastrtps_shared_cpp/custom_publisher_info.hpp"
 #include "rmw_fastrtps_shared_cpp/guid_utils.hpp"
+#include "rmw_fastrtps_shared_cpp/loan_manager.hpp"
 #include "rmw_fastrtps_shared_cpp/names.hpp"
 #include "rmw_fastrtps_shared_cpp/namespace_prefix.hpp"
 #include "rmw_fastrtps_shared_cpp/qos.hpp"
@@ -55,15 +57,20 @@
 #include "tracetools/tracetools.h"
 
 #include "./type_support_common.hpp"
+#include "xcdr_context.hpp"
+#include "rosidl_typesupport_xcdr_c/message_type_support.h"
 
 extern "C"
 {
-rmw_client_t *
-rmw_create_client(
+static rmw_client_t *
+create_client(
   const rmw_node_t * node,
   const rosidl_service_type_support_t * type_supports,
   const char * service_name,
-  const rmw_qos_profile_t * qos_policies)
+  const rmw_qos_profile_t * qos_policies,
+  bool use_context,
+  const rosidl_runtime_c__message_context_t * request_context,
+  const rosidl_runtime_c__message_context_t * response_context)
 {
   /////
   // Check input parameters
@@ -115,9 +122,39 @@ rmw_create_client(
 
   /////
   // Get RMW Type Support
-  const rosidl_service_type_support_t * type_support = get_service_typesupport_handle(
-    type_supports, RMW_FASTRTPS_CPP_TYPESUPPORT_C);
-  if (!type_support) {
+  const rosidl_service_type_support_t * type_support = nullptr;
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> request_xcdr;
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> response_xcdr;
+  if (use_context) {
+    if (!type_supports->request_typesupport || !type_supports->response_typesupport ||
+      !type_supports->get_type_hash_func ||
+      !type_supports->request_typesupport->get_type_hash_func ||
+      !type_supports->response_typesupport->get_type_hash_func)
+    {
+      RMW_SET_ERROR_MSG("context client requires service and message type metadata");
+      return nullptr;
+    }
+    if (!type_supports->get_type_hash_func(type_supports) ||
+      !type_supports->request_typesupport->get_type_hash_func(type_supports->request_typesupport) ||
+      !type_supports->response_typesupport->get_type_hash_func(type_supports->response_typesupport))
+    {
+      RMW_SET_ERROR_MSG("context client type hash is null");
+      return nullptr;
+    }
+    request_xcdr = rmw_fastrtps_shared_cpp::XcdrContext::create(
+      type_supports->request_typesupport, request_context, true);
+    if (!request_xcdr) {
+      return nullptr;
+    }
+    response_xcdr = rmw_fastrtps_shared_cpp::XcdrContext::create(
+      type_supports->response_typesupport, response_context, false);
+    if (!response_xcdr) {
+      return nullptr;
+    }
+  } else {
+    type_support = get_service_typesupport_handle(type_supports, RMW_FASTRTPS_CPP_TYPESUPPORT_C);
+  }
+  if (!use_context && !type_support) {
     rcutils_error_string_t prev_error_string = rcutils_get_error_string();
     rcutils_reset_error();
     type_support = get_service_typesupport_handle(
@@ -141,14 +178,29 @@ rmw_create_client(
   // Find and check existing topics and types
 
   // Create Topic and Type names
-  auto service_members = static_cast<const service_type_support_callbacks_t *>(type_support->data);
-  auto request_members = static_cast<const message_type_support_callbacks_t *>(
-    service_members->request_members_->data);
-  auto response_members = static_cast<const message_type_support_callbacks_t *>(
-    service_members->response_members_->data);
-
-  std::string request_type_name = _create_type_name(request_members);
-  std::string response_type_name = _create_type_name(response_members);
+  auto service_members = type_support ?
+    static_cast<const service_type_support_callbacks_t *>(type_support->data) : nullptr;
+  auto request_members = service_members ? static_cast<const message_type_support_callbacks_t *>(
+    service_members->request_members_->data) : nullptr;
+  auto response_members = service_members ? static_cast<const message_type_support_callbacks_t *>(
+    service_members->response_members_->data) : nullptr;
+  const auto * request_callbacks = request_xcdr ?
+    static_cast<const rosidl_message_xcdr_type_support_t *>(request_xcdr->base->data) : nullptr;
+  const auto * response_callbacks = response_xcdr ?
+    static_cast<const rosidl_message_xcdr_type_support_t *>(response_xcdr->base->data) : nullptr;
+  if (use_context &&
+    (!request_callbacks->message_namespace || !request_callbacks->message_name ||
+    !response_callbacks->message_namespace || !response_callbacks->message_name))
+  {
+    RMW_SET_ERROR_MSG("XCDR service type support has no message names");
+    return nullptr;
+  }
+  std::string request_type_name = use_context ?
+    _create_type_name(request_callbacks->message_namespace, request_callbacks->message_name) :
+    _create_type_name(request_members);
+  std::string response_type_name = use_context ?
+    _create_type_name(response_callbacks->message_namespace, response_callbacks->message_name) :
+    _create_type_name(response_members);
 
   std::string request_topic_name = _create_topic_name(
     &adapted_qos_policies, ros_service_requester_prefix, service_name, "Request").to_string();
@@ -170,6 +222,35 @@ rmw_create_client(
       request_topic_name.c_str(), request_type_name.c_str());
     return nullptr;
   }
+
+  if (use_context) {
+    auto publisher_qos = publisher->get_qos();
+    publisher_qos.entity_factory().autoenable_created_entities = false;
+    publisher = dds_participant->create_publisher(publisher_qos);
+    if (!publisher) {
+      RMW_SET_ERROR_MSG("failed to create XCDR service client publisher");
+      return nullptr;
+    }
+    auto subscriber_qos = subscriber->get_qos();
+    subscriber_qos.entity_factory().autoenable_created_entities = false;
+    subscriber = dds_participant->create_subscriber(subscriber_qos);
+    if (!subscriber) {
+      dds_participant->delete_publisher(publisher);
+      RMW_SET_ERROR_MSG("failed to create XCDR service client subscriber");
+      return nullptr;
+    }
+  }
+  auto cleanup_parents = rcpputils::make_scope_exit(
+    [dds_participant, publisher, subscriber, use_context]() {
+      if (use_context) {
+        if (eprosima::fastdds::dds::RETCODE_OK != dds_participant->delete_subscriber(subscriber)) {
+          RMW_SAFE_FWRITE_TO_STDERR("failed to delete XCDR client subscriber\n");
+        }
+        if (eprosima::fastdds::dds::RETCODE_OK != dds_participant->delete_publisher(publisher)) {
+          RMW_SAFE_FWRITE_TO_STDERR("failed to delete XCDR client publisher\n");
+        }
+      }
+    });
 
   // Get response topic and type
   eprosima::fastdds::dds::TypeSupport response_fastdds_type;
@@ -206,7 +287,12 @@ rmw_create_client(
       delete info;
     });
 
-  info->typesupport_identifier_ = type_support->typesupport_identifier;
+  info->typesupport_identifier_ = use_context ?
+    request_xcdr->base->typesupport_identifier : type_support->typesupport_identifier;
+  info->request_context_ = request_xcdr;
+  info->response_context_ = response_xcdr;
+  info->publisher_ = publisher;
+  info->subscriber_ = subscriber;
   info->request_publisher_matched_count_ = 0;
   info->response_subscriber_matched_count_ = 0;
 
@@ -216,7 +302,11 @@ rmw_create_client(
   info->response_type_support_impl_ = response_members;
 
   if (!request_fastdds_type) {
-    auto tsupport = new (std::nothrow) RequestTypeSupport_cpp(service_members,
+    rmw_fastrtps_shared_cpp::TypeSupport * tsupport = use_context ?
+      static_cast<rmw_fastrtps_shared_cpp::TypeSupport *>(
+      new (std::nothrow) rmw_fastrtps_cpp::RegionTypeSupport(
+        type_supports->request_typesupport, request_type_name)) :
+      new (std::nothrow) RequestTypeSupport_cpp(service_members,
         type_supports->request_typesupport);
     if (!tsupport) {
       RMW_SET_ERROR_MSG("create_client() failed to allocate request typesupport");
@@ -226,7 +316,11 @@ rmw_create_client(
     request_fastdds_type.reset(tsupport);
   }
   if (!response_fastdds_type) {
-    auto tsupport = new (std::nothrow) ResponseTypeSupport_cpp(service_members,
+    rmw_fastrtps_shared_cpp::TypeSupport * tsupport = use_context ?
+      static_cast<rmw_fastrtps_shared_cpp::TypeSupport *>(
+      new (std::nothrow) rmw_fastrtps_cpp::RegionTypeSupport(
+        type_supports->response_typesupport, response_type_name)) :
+      new (std::nothrow) ResponseTypeSupport_cpp(service_members,
         type_supports->response_typesupport);
     if (!tsupport) {
       RMW_SET_ERROR_MSG("create_client() failed to allocate response typesupport");
@@ -234,6 +328,14 @@ rmw_create_client(
     }
 
     response_fastdds_type.reset(tsupport);
+  }
+
+  if (use_context &&
+    (!dynamic_cast<rmw_fastrtps_shared_cpp::TypeSupport *>(request_fastdds_type.get()) ||
+    !dynamic_cast<rmw_fastrtps_shared_cpp::TypeSupport *>(response_fastdds_type.get())))
+  {
+    RMW_SET_ERROR_MSG("existing DDS service types do not support XCDR contexts");
+    return nullptr;
   }
 
   if (eprosima::fastdds::dds::RETCODE_OK != request_fastdds_type.register_type(dds_participant)) {
@@ -358,6 +460,14 @@ rmw_create_client(
     [subscriber, info]() {
       subscriber->delete_datareader(info->response_reader_);
     });
+  if (use_context &&
+    (eprosima::fastdds::dds::RETCODE_OK !=
+    info->response_reader_->set_type_support_context(response_xcdr) ||
+    eprosima::fastdds::dds::RETCODE_OK != info->response_reader_->enable()))
+  {
+    RMW_SET_ERROR_MSG("failed to enable XCDR service client response reader");
+    return nullptr;
+  }
 
   // If FASTDDS_DEFAULT_PROFILES_FILE defined, fill DataWriter QoS with a publisher profile
   // located based on topic name defined by _create_topic_name(). If no profile is found, a search
@@ -426,6 +536,26 @@ rmw_create_client(
     [publisher, info]() {
       publisher->delete_datawriter(info->request_writer_);
     });
+  if (use_context &&
+    (eprosima::fastdds::dds::RETCODE_OK !=
+    info->request_writer_->set_type_support_context(request_xcdr) ||
+    eprosima::fastdds::dds::RETCODE_OK != info->request_writer_->enable()))
+  {
+    RMW_SET_ERROR_MSG("failed to enable XCDR service client request writer");
+    return nullptr;
+  }
+  if (use_context) {
+    try {
+      info->writer_loans_ = std::make_shared<CustomPublisherInfo>();
+      info->writer_loans_->data_writer_ = info->request_writer_;
+      info->writer_loans_->xcdr_context_ = request_xcdr;
+      info->reader_loans_ = std::make_shared<rmw_fastrtps_shared_cpp::LoanManager>(
+        info->response_reader_->get_qos().reader_resource_limits().outstanding_reads_allocation);
+    } catch (const std::bad_alloc &) {
+      RMW_SET_ERROR_MSG("failed to allocate XCDR client loan tracking");
+      return nullptr;
+    }
+  }
 
   /////
   // Create client
@@ -482,12 +612,32 @@ rmw_create_client(
   cleanup_datawriter.cancel();
   cleanup_datareader.cancel();
   cleanup_info.cancel();
+  cleanup_parents.cancel();
   if (TRACETOOLS_TRACEPOINT_ENABLED(rmw_client_init)) {
     rmw_gid_t gid{};
     rmw_fastrtps_shared_cpp::copy_from_fastdds_guid_to_byte_array(info->reader_guid_, gid.data);
     TRACETOOLS_DO_TRACEPOINT(rmw_client_init, static_cast<const void *>(rmw_client), gid.data);
   }
   return rmw_client;
+}
+
+rmw_client_t *
+rmw_create_client(
+  const rmw_node_t * node, const rosidl_service_type_support_t * type_supports,
+  const char * service_name, const rmw_qos_profile_t * qos_policies)
+{
+  return create_client(node, type_supports, service_name, qos_policies, false, nullptr, nullptr);
+}
+
+rmw_client_t *
+rmw_create_client_with_context(
+  const rmw_node_t * node, const rosidl_service_type_support_t * type_supports,
+  const rosidl_runtime_c__message_context_t * request_context,
+  const rosidl_runtime_c__message_context_t * response_context,
+  const char * service_name, const rmw_qos_profile_t * qos_policies)
+{
+  return create_client(
+    node, type_supports, service_name, qos_policies, true, request_context, response_context);
 }
 
 rmw_ret_t

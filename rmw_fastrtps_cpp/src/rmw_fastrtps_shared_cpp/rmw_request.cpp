@@ -54,6 +54,10 @@ __rmw_send_request(
 
   auto info = static_cast<CustomClientInfo *>(client->data);
   assert(info);
+  if (info->request_context_) {
+    RMW_SET_ERROR_MSG("context clients require loaned requests");
+    return RMW_RET_UNSUPPORTED;
+  }
 
   eprosima::fastdds::rtps::WriteParams wparams;
   rmw_fastrtps_shared_cpp::SerializedData data;
@@ -99,6 +103,10 @@ __rmw_take_request(
 
   auto info = static_cast<CustomServiceInfo *>(service->data);
   assert(info);
+  if (info->request_context_) {
+    RMW_SET_ERROR_MSG("context services require loaned requests");
+    return RMW_RET_UNSUPPORTED;
+  }
 
   CustomServiceRequest request;
 

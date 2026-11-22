@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <list>
 #include <mutex>
 #include <set>
 #include <string>
@@ -122,8 +123,11 @@ struct BufferPublisherState
 
 struct XcdrPublisherLoan
 {
+  enum class State {borrowed, in_flight, pending};
+  void * view{nullptr};
   void * sample{nullptr};
   std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> constraints;
+  State state{State::in_flight};
 };
 
 typedef struct CustomPublisherInfo : public CustomEventInfo
@@ -134,7 +138,7 @@ typedef struct CustomPublisherInfo : public CustomEventInfo
   eprosima::fastdds::dds::Publisher * owned_publisher_{nullptr};
   std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> xcdr_context_;
   std::mutex xcdr_loan_mutex_;
-  std::unordered_map<void *, XcdrPublisherLoan> xcdr_loans_;
+  std::list<XcdrPublisherLoan> xcdr_loans_;
   RMWPublisherEvent * publisher_event_{nullptr};
   CustomDataWriterListener * data_writer_listener_{nullptr};
   eprosima::fastdds::dds::TypeSupport type_support_;

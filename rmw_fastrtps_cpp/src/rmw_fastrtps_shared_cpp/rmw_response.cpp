@@ -54,6 +54,10 @@ __rmw_take_response(
 
   auto info = static_cast<CustomClientInfo *>(client->data);
   assert(info);
+  if (info->response_context_) {
+    RMW_SET_ERROR_MSG("context clients require loaned responses");
+    return RMW_RET_UNSUPPORTED;
+  }
 
   CustomClientResponse response;
 
@@ -126,6 +130,10 @@ __rmw_send_response(
 
   auto info = static_cast<CustomServiceInfo *>(service->data);
   assert(info);
+  if (info->response_context_) {
+    RMW_SET_ERROR_MSG("context services require loaned responses");
+    return RMW_RET_UNSUPPORTED;
+  }
 
   eprosima::fastdds::rtps::WriteParams wparams;
   rmw_fastrtps_shared_cpp::copy_from_byte_array_to_fastdds_guid(
