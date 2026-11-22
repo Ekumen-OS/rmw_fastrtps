@@ -46,6 +46,10 @@
 #include "rmw_fastrtps_shared_cpp/custom_event_info.hpp"
 
 class RMWPublisherEvent;
+namespace rmw_fastrtps_shared_cpp
+{
+struct XcdrContext;
+}
 
 class CustomDataWriterListener final : public eprosima::fastdds::dds::DataWriterListener
 {
@@ -116,11 +120,21 @@ struct BufferPublisherState
   std::vector<rmw_gid_t> cpu_only_subscribers;
 };
 
+struct XcdrPublisherLoan
+{
+  void * sample{nullptr};
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> constraints;
+};
+
 typedef struct CustomPublisherInfo : public CustomEventInfo
 {
   virtual ~CustomPublisherInfo() = default;
 
   eprosima::fastdds::dds::DataWriter * data_writer_{nullptr};
+  eprosima::fastdds::dds::Publisher * owned_publisher_{nullptr};
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> xcdr_context_;
+  std::mutex xcdr_loan_mutex_;
+  std::unordered_map<void *, XcdrPublisherLoan> xcdr_loans_;
   RMWPublisherEvent * publisher_event_{nullptr};
   CustomDataWriterListener * data_writer_listener_{nullptr};
   eprosima::fastdds::dds::TypeSupport type_support_;

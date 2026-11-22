@@ -35,6 +35,8 @@
 #include "rmw_fastrtps_shared_cpp/utils.hpp"
 
 #include "rosidl_dynamic_typesupport/types.h"
+#include "rosidl_typesupport_xcdr_c/message_type_support.h"
+#include "xcdr_context.hpp"
 
 #include "tracetools/tracetools.h"
 
@@ -492,6 +494,7 @@ struct LoanManager
   {
     GenericSequence data_seq{};
     eprosima::fastdds::dds::SampleInfoSeq info_seq{};
+    void * view{nullptr};
   };
 
   explicit LoanManager(
@@ -500,11 +503,15 @@ struct LoanManager
   {
   }
 
-  void add_item(
-    std::unique_ptr<Item> item)
+  bool add_item(
+    std::unique_ptr<Item> & item)
   {
     std::lock_guard<std::mutex> guard(mtx);
-    items.push_back(std::move(item));
+    try {
+      return items.push_back(std::move(item)) != nullptr;
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
   }
 
   std::unique_ptr<Item> erase_item(
@@ -514,7 +521,7 @@ struct LoanManager
 
     std::lock_guard<std::mutex> guard(mtx);
     for (auto it = items.begin(); it != items.end(); ++it) {
-      if (loaned_message == (*it)->data_seq.buffer()[0]) {
+      if (loaned_message == ((*it)->view ? (*it)->view : (*it)->data_seq.buffer()[0])) {
         ret = std::move(*it);
         items.erase(it);
         break;
@@ -524,11 +531,24 @@ struct LoanManager
     return ret;
   }
 
+  bool empty()
+  {
+    std::lock_guard<std::mutex> guard(mtx);
+    return items.empty();
+  }
+
 private:
   std::mutex mtx;
   using ItemVector = eprosima::fastdds::ResourceLimitedVector<std::unique_ptr<Item>>;
   ItemVector items RCPPUTILS_TSA_GUARDED_BY(mtx);
 };
+
+bool
+__subscription_has_outstanding_loans(const rmw_subscription_t * subscription)
+{
+  auto info = static_cast<CustomSubscriberInfo *>(subscription->data);
+  return info->loan_manager_ && !info->loan_manager_->empty();
+}
 
 void
 __init_subscription_for_loans(
@@ -537,7 +557,7 @@ __init_subscription_for_loans(
   auto info = static_cast<CustomSubscriberInfo *>(subscription->data);
   const auto & qos = info->data_reader_->get_qos();
   // The type support in the RMW implementation is always XCDR1.
-  subscription->can_loan_messages =
+  subscription->can_loan_messages = info->xcdr_context_ ||
     info->type_support_->is_plain(eprosima::fastdds::dds::XCDR_DATA_REPRESENTATION);
   if (subscription->can_loan_messages) {
     const auto & allocation_qos = qos.reader_resource_limits().outstanding_reads_allocation;
@@ -551,7 +571,8 @@ __rmw_take_loaned_message_internal(
   const rmw_subscription_t * subscription,
   void ** loaned_message,
   bool * taken,
-  rmw_message_info_t * message_info)
+  rmw_message_info_t * message_info,
+  const rosidl_runtime_c__message_context_t * context)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
@@ -566,11 +587,30 @@ __rmw_take_loaned_message_internal(
   RMW_CHECK_ARGUMENT_FOR_NULL(taken, RMW_RET_INVALID_ARGUMENT);
 
   auto info = static_cast<CustomSubscriberInfo *>(subscription->data);
+  if (context && !info->xcdr_context_) {
+    RMW_SET_ERROR_MSG("per-loan context requires an XCDR subscription");
+    return RMW_RET_UNSUPPORTED;
+  }
+  std::shared_ptr<XcdrContext> refinement;
+  if (info->xcdr_context_) {
+    auto ret = create_xcdr_refinement(info->xcdr_context_, context, refinement);
+    if (ret != RMW_RET_OK) {
+      return ret;
+    }
+  }
+  *taken = false;
+  *loaned_message = nullptr;
 
-  auto item = std::make_unique<rmw_fastrtps_shared_cpp::LoanManager::Item>();
+  auto item = std::unique_ptr<rmw_fastrtps_shared_cpp::LoanManager::Item>(
+    new (std::nothrow) rmw_fastrtps_shared_cpp::LoanManager::Item());
+  if (!item) {
+    RMW_SET_ERROR_MSG("failed to allocate reader loan tracking");
+    return RMW_RET_BAD_ALLOC;
+  }
 
+  eprosima::fastdds::dds::ReturnCode_t take_result;
   while (eprosima::fastdds::dds::RETCODE_OK ==
-    info->data_reader_->take(item->data_seq, item->info_seq, 1))
+    (take_result = info->data_reader_->take(item->data_seq, item->info_seq, 1)))
   {
     if (item->info_seq[0].valid_data &&
       !is_ignored_local_sample(subscription, info, item->info_seq[0]))
@@ -578,10 +618,62 @@ __rmw_take_loaned_message_internal(
       if (nullptr != message_info) {
         _assign_message_info(identifier, message_info, &item->info_seq[0]);
       }
-      *loaned_message = item->data_seq.buffer()[0];
+      if (info->xcdr_context_) {
+        auto * holder = static_cast<SerializedData *>(item->data_seq.buffer()[0]);
+        if (!holder || !holder->data) {
+          if (eprosima::fastdds::dds::RETCODE_OK !=
+            info->data_reader_->return_loan(item->data_seq, item->info_seq))
+          {
+            RMW_SET_ERROR_MSG("failed to return malformed XCDR reader loan");
+            return RMW_RET_ERROR;
+          }
+          if (!rmw_error_is_set()) {
+            RMW_SET_ERROR_MSG("failed to cast received XCDR sample");
+          }
+          return RMW_RET_ERROR;
+        }
+        const auto * baseline =
+          rosidl_typesupport_xcdr_c_get_constraints(info->xcdr_context_->handle());
+        const auto * extra = refinement ?
+          rosidl_typesupport_xcdr_c_get_constraints(refinement->handle()) : nullptr;
+        if ((baseline && RCUTILS_RET_OK != rosidl_typesupport_xcdr_c_validate_message(
+            info->xcdr_context_->handle(), baseline, holder->data, nullptr, nullptr)) ||
+          (extra && RCUTILS_RET_OK != rosidl_typesupport_xcdr_c_validate_message(
+            refinement->handle(), extra, holder->data, nullptr, nullptr)))
+        {
+          rosidl_typesupport_xcdr_c_destroy_message(info->xcdr_context_->handle(), holder->data);
+          holder->data = nullptr;
+          if (eprosima::fastdds::dds::RETCODE_OK !=
+            info->data_reader_->return_loan(item->data_seq, item->info_seq))
+          {
+            RMW_SET_ERROR_MSG("failed to return rejected XCDR reader loan");
+            return RMW_RET_ERROR;
+          }
+          if (!rmw_error_is_set()) {
+            RMW_SET_ERROR_MSG("XCDR reader loan violates its constraints");
+          }
+          return RMW_RET_ERROR;
+        }
+        item->view = holder->data;
+      }
+      void * result = item->view ? item->view : item->data_seq.buffer()[0];
+      if (!info->loan_manager_->add_item(item)) {
+        if (info->xcdr_context_) {
+          auto * holder = static_cast<SerializedData *>(item->data_seq.buffer()[0]);
+          rosidl_typesupport_xcdr_c_destroy_message(info->xcdr_context_->handle(), holder->data);
+          holder->data = nullptr;
+        }
+        if (eprosima::fastdds::dds::RETCODE_OK !=
+          info->data_reader_->return_loan(item->data_seq, item->info_seq))
+        {
+          RMW_SET_ERROR_MSG("failed to return untracked reader loan");
+          return RMW_RET_ERROR;
+        }
+        RMW_SET_ERROR_MSG("failed to track reader loan");
+        return RMW_RET_ERROR;
+      }
+      *loaned_message = result;
       *taken = true;
-
-      info->loan_manager_->add_item(std::move(item));
 
       TRACETOOLS_TRACEPOINT(
         rmw_take,
@@ -593,9 +685,25 @@ __rmw_take_loaned_message_internal(
     }
 
     // Should return loan before taking again
-    info->data_reader_->return_loan(item->data_seq, item->info_seq);
+    if (info->xcdr_context_) {
+      auto * holder = static_cast<SerializedData *>(item->data_seq.buffer()[0]);
+      if (holder && holder->data) {
+        rosidl_typesupport_xcdr_c_destroy_message(info->xcdr_context_->handle(), holder->data);
+        holder->data = nullptr;
+      }
+    }
+    if (eprosima::fastdds::dds::RETCODE_OK !=
+      info->data_reader_->return_loan(item->data_seq, item->info_seq))
+    {
+      RMW_SET_ERROR_MSG("failed to return skipped reader loan");
+      return RMW_RET_ERROR;
+    }
   }
 
+  if (info->xcdr_context_ && take_result != eprosima::fastdds::dds::RETCODE_NO_DATA) {
+    RMW_SET_ERROR_MSG("failed to take XCDR reader loan");
+    return RMW_RET_ERROR;
+  }
   // No data available, return loan information.
   *taken = false;
   TRACETOOLS_TRACEPOINT(
@@ -627,6 +735,11 @@ __rmw_return_loaned_message_from_subscription(
   std::unique_ptr<rmw_fastrtps_shared_cpp::LoanManager::Item> item;
   item = info->loan_manager_->erase_item(loaned_message);
   if (item != nullptr) {
+    if (info->xcdr_context_) {
+      auto * holder = static_cast<SerializedData *>(item->data_seq.buffer()[0]);
+      rosidl_typesupport_xcdr_c_destroy_message(info->xcdr_context_->handle(), holder->data);
+      holder->data = nullptr;
+    }
     auto ret_code = info->data_reader_->return_loan(item->data_seq, item->info_seq);
     if (eprosima::fastdds::dds::RETCODE_OK != ret_code) {
       RMW_SET_ERROR_MSG("Error returning loan");

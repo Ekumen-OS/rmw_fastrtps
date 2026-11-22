@@ -32,6 +32,7 @@
 #include "rmw_fastrtps_shared_cpp/TypeSupport.hpp"
 
 #include "identifier.hpp"
+#include "xcdr_publisher.hpp"
 #include "buffer_backend_context.hpp"
 
 #include "rosidl_typesupport_fastrtps_cpp/message_type_support.h"
@@ -310,6 +311,13 @@ rmw_publish_loaned_message(
   void * ros_message,
   rmw_publisher_allocation_t * allocation)
 {
+  if (publisher && publisher->implementation_identifier == eprosima_fastrtps_identifier &&
+    publisher->data && static_cast<CustomPublisherInfo *>(publisher->data)->xcdr_context_)
+  {
+    RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
+    return rmw_fastrtps_cpp::publish_xcdr_message(
+      publisher, static_cast<CustomPublisherInfo *>(publisher->data), ros_message);
+  }
   return rmw_fastrtps_shared_cpp::__rmw_publish_loaned_message(
     eprosima_fastrtps_identifier, publisher, ros_message, allocation);
 }

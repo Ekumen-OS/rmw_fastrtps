@@ -33,6 +33,7 @@
 #include "rmw_fastrtps_shared_cpp/rmw_context_impl.hpp"
 #include "rmw_fastrtps_shared_cpp/subscription.hpp"
 #include "rmw_fastrtps_shared_cpp/utils.hpp"
+#include "xcdr_context.hpp"
 #include "rmw_fastrtps_shared_cpp/TypeSupport.hpp"
 
 namespace rmw_fastrtps_shared_cpp
@@ -135,6 +136,11 @@ __rmw_subscription_set_content_filter(
     return RMW_RET_OK;
   }
 
+  if (__subscription_has_outstanding_loans(subscription)) {
+    RMW_SET_ERROR_MSG("cannot recreate data reader with outstanding loans");
+    return RMW_RET_ERROR;
+  }
+
   eprosima::fastdds::dds::DomainParticipant * dds_participant =
     info->dds_participant_;
   eprosima::fastdds::dds::TopicDescription * des_topic = nullptr;
@@ -145,44 +151,38 @@ __rmw_subscription_set_content_filter(
   // match endpoints and raise statuses before create_datareader() returns.
   const eprosima::fastdds::dds::StatusMask listener_mask = info->data_reader_->get_status_mask();
 
-  rmw_ret_t ret = rmw_fastrtps_shared_cpp::__rmw_destroy_subscription(
-    identifier,
-    info->node_,
-    subscription,
-    true /* reset_cft */);
-  if (ret != RMW_RET_OK) {
-    RMW_SET_ERROR_MSG("delete subscription with reset cft");
+  eprosima::fastdds::dds::ContentFilteredTopic * new_filter = nullptr;
+  if (!filtered_topic && !rmw_fastrtps_shared_cpp::create_content_filtered_topic(
+      dds_participant, info->topic_, info->topic_name_mangled_, options, &new_filter))
+  {
+    RMW_SET_ERROR_MSG("create_contentfilteredtopic() failed to create contentfilteredtopic");
     return RMW_RET_ERROR;
   }
+  auto cleanup_filter = rcpputils::make_scope_exit(
+    [dds_participant, &new_filter]() {
+      if (new_filter) {
+        dds_participant->delete_contentfilteredtopic(new_filter);
+      }
+    });
 
-  if (!filtered_topic) {
-    // create content filtered topic
-    eprosima::fastdds::dds::ContentFilteredTopic * filtered_topic = nullptr;
-    if (!rmw_fastrtps_shared_cpp::create_content_filtered_topic(
-        dds_participant, info->topic_,
-        info->topic_name_mangled_, options, &filtered_topic))
-    {
-      RMW_SET_ERROR_MSG("create_contentfilteredtopic() failed to create contentfilteredtopic");
-      return RMW_RET_ERROR;
-    }
-    info->filtered_topic_ = filtered_topic;
-    des_topic = filtered_topic;
-  } else {
-    // use the existing parent topic
+  if (filtered_topic) {
     des_topic = info->topic_;
+  } else {
+    des_topic = new_filter;
   }
 
   // create data reader
   eprosima::fastdds::dds::Subscriber * subscriber = info->subscriber_;
   const rmw_subscription_options_t * subscription_options =
     &subscription->options;
+  eprosima::fastdds::dds::DataReader * new_reader = nullptr;
   if (!rmw_fastrtps_shared_cpp::create_datareader(
       info->datareader_qos_,
       subscription_options,
       subscriber,
       des_topic,
       info->data_reader_listener_,
-      &info->data_reader_,
+      &new_reader,
       listener_mask))
   {
     RMW_SET_ERROR_MSG("create_datareader() could not create data reader");
@@ -190,35 +190,63 @@ __rmw_subscription_set_content_filter(
   }
 
   // Initialize DataReader's StatusCondition to be notified when new data is available
-  info->data_reader_->get_statuscondition().set_enabled_statuses(
+  new_reader->get_statuscondition().set_enabled_statuses(
     eprosima::fastdds::dds::StatusMask::data_available());
 
-  // lambda to delete datareader
   auto cleanup_datareader = rcpputils::make_scope_exit(
-    [subscriber, info]()
+    [subscriber, new_reader]()
     {
-      subscriber->delete_datareader(info->data_reader_);
+      if (eprosima::fastdds::dds::RETCODE_OK != subscriber->delete_datareader(new_reader)) {
+        RMW_SAFE_FWRITE_TO_STDERR("failed to clean up replacement data reader\n");
+      }
     });
-
-  /////
-  // Update RMW GID
-  info->subscription_gid_ = rmw_fastrtps_shared_cpp::create_rmw_gid(
-    identifier, info->data_reader_->guid());
-
-  rmw_dds_common::Context * common_context = info->common_context_;
-  const rmw_node_t * node = info->node_;
-
-  // Update graph
-  ret = common_context->add_subscriber_graph(
-    info->subscription_gid_,
-    node->name, node->namespace_
-  );
-  if (RMW_RET_OK != ret) {
+  if (info->xcdr_context_ &&
+    (eprosima::fastdds::dds::RETCODE_OK !=
+    new_reader->set_type_support_context(info->xcdr_context_) ||
+    eprosima::fastdds::dds::RETCODE_OK != new_reader->enable()))
+  {
+    RMW_SET_ERROR_MSG("failed to enable XCDR data reader");
     return RMW_RET_ERROR;
   }
 
+  auto new_gid = rmw_fastrtps_shared_cpp::create_rmw_gid(identifier, new_reader->guid());
+  rmw_dds_common::Context * common_context = info->common_context_;
+  const rmw_node_t * node = info->node_;
+  rmw_ret_t ret = common_context->add_subscriber_graph(new_gid, node->name, node->namespace_);
+  if (RMW_RET_OK != ret) {
+    if (!rmw_error_is_set()) {
+      RMW_SET_ERROR_MSG("failed to add replacement reader to graph");
+    }
+    return RMW_RET_ERROR;
+  }
+
+  auto participant_info =
+    static_cast<CustomParticipantInfo *>(node->context->impl->participant_info);
+  ret = rmw_fastrtps_shared_cpp::destroy_subscription(
+    identifier, participant_info, subscription, true /* reset_cft */);
+  if (RMW_RET_OK != ret) {
+    rmw_reset_error();
+    if (RMW_RET_OK !=
+      common_context->remove_subscriber_graph(new_gid, node->name, node->namespace_))
+    {
+      RMW_SAFE_FWRITE_TO_STDERR("failed to remove replacement reader from graph\n");
+      rmw_reset_error();
+    }
+    RMW_SET_ERROR_MSG("failed to delete original data reader");
+    return RMW_RET_ERROR;
+  }
+
+  auto old_gid = info->subscription_gid_;
+  info->data_reader_ = new_reader;
+  info->subscription_gid_ = new_gid;
+  info->filtered_topic_ = new_filter;
   cleanup_datareader.cancel();
-  return RMW_RET_OK;
+  cleanup_filter.cancel();
+  ret = common_context->remove_subscriber_graph(old_gid, node->name, node->namespace_);
+  if (RMW_RET_OK != ret && !rmw_error_is_set()) {
+    RMW_SET_ERROR_MSG("failed to remove original reader from graph");
+  }
+  return ret;
 }
 
 rmw_ret_t

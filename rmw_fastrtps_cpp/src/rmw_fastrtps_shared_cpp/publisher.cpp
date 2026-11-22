@@ -40,12 +40,19 @@ destroy_publisher(
     auto info = static_cast<CustomPublisherInfo *>(publisher->data);
 
     // Delete DataWriter
-    eprosima::fastdds::dds::ReturnCode_t ret = participant_info->publisher_->delete_datawriter(
-      info->data_writer_);
+    auto * owner = info->owned_publisher_ ? info->owned_publisher_ : participant_info->publisher_;
+    eprosima::fastdds::dds::ReturnCode_t ret = owner->delete_datawriter(info->data_writer_);
     if (eprosima::fastdds::dds::RETCODE_OK != ret) {
       RMW_SET_ERROR_MSG("Failed to delete datawriter");
       // This is the first failure on this function, and we have not changed state.
       // This means it should be safe to return an error
+      return RMW_RET_ERROR;
+    }
+    if (info->owned_publisher_ &&
+      eprosima::fastdds::dds::RETCODE_OK !=
+      participant_info->participant_->delete_publisher(info->owned_publisher_))
+    {
+      RMW_SET_ERROR_MSG("Failed to delete XCDR publisher");
       return RMW_RET_ERROR;
     }
 

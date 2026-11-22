@@ -27,7 +27,8 @@ create_publisher(
   const rosidl_message_type_support_t * type_supports,
   const char * topic_name,
   const rmw_qos_profile_t * qos_policies,
-  const rmw_publisher_options_t * publisher_options);
+  const rmw_publisher_options_t * publisher_options,
+  const rosidl_runtime_c__message_context_t * context = nullptr);
 }  // namespace rmw_fastrtps_cpp
 
 #endif  // PUBLISHER_HPP_

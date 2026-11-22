@@ -44,6 +44,7 @@ find_package(rosidl_typesupport_fastrtps_cpp REQUIRED)
 find_package(rosidl_typesupport_introspection_c REQUIRED)
 find_package(rosidl_typesupport_introspection_cpp REQUIRED)
 find_package(rosidl_buffer_backend_registry REQUIRED)
+find_package(rosidl_typesupport_xcdr_c REQUIRED)
 
 add_library(rmw_fastrtps_cpp
   src/buffer_backend_loader.cpp
@@ -92,6 +93,8 @@ add_library(rmw_fastrtps_cpp
   src/serialization_format.cpp
   src/subscription.cpp
   src/type_support_common.cpp
+  src/xcdr_context.cpp
+  src/xcdr_publisher.cpp
   src/rmw_get_endpoint_network_flow.cpp
   src/rmw_fastrtps_shared_cpp/custom_participant_info.cpp
   src/rmw_fastrtps_shared_cpp/custom_publisher_info.cpp
@@ -159,6 +162,7 @@ target_link_libraries(rmw_fastrtps_cpp PRIVATE
   rosidl_typesupport_fastrtps_c::rosidl_typesupport_fastrtps_c
   rosidl_typesupport_introspection_c::rosidl_typesupport_introspection_c
   rosidl_typesupport_introspection_cpp::rosidl_typesupport_introspection_cpp
+  rosidl_typesupport_xcdr_c::rosidl_typesupport_xcdr_c
   tracetools::tracetools
 )
 
@@ -201,6 +205,7 @@ if(BUILD_TESTING)
 
   find_package(ament_cmake_gtest REQUIRED)
   find_package(osrf_testing_tools_cpp REQUIRED)
+  find_package(rosidl_typesupport_xcdr_cpp_tests REQUIRED)
   find_package(test_msgs REQUIRED)
 
   add_subdirectory(test)

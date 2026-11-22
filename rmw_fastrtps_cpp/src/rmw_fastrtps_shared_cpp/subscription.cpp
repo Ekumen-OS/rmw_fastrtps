@@ -48,7 +48,7 @@ destroy_subscription(
 
     // Delete DataReader
     eprosima::fastdds::dds::ReturnCode_t ret =
-      participant_info->subscriber_->delete_datareader(info->data_reader_);
+      info->subscriber_->delete_datareader(info->data_reader_);
     if (eprosima::fastdds::dds::RETCODE_OK != ret) {
       RMW_SET_ERROR_MSG("Failed to delete datareader");
       // This is the first failure on this function, and we have not changed state.
@@ -64,6 +64,14 @@ destroy_subscription(
 
     if (reset_cft) {
       return RMW_RET_OK;
+    }
+
+    if (info->owns_subscriber_ &&
+      eprosima::fastdds::dds::RETCODE_OK !=
+      participant_info->participant_->delete_subscriber(info->subscriber_))
+    {
+      RMW_SET_ERROR_MSG("Failed to delete XCDR subscriber");
+      return RMW_RET_ERROR;
     }
 
     // Delete DataReader listener

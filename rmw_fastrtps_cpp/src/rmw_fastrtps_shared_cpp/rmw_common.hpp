@@ -412,7 +412,8 @@ __rmw_take_loaned_message_internal(
   const rmw_subscription_t * subscription,
   void ** loaned_message,
   bool * taken,
-  rmw_message_info_t * message_info);
+  rmw_message_info_t * message_info,
+  const rosidl_runtime_c__message_context_t * context = nullptr);
 
 RMW_FASTRTPS_CPP_PUBLIC
 rmw_ret_t
@@ -420,6 +421,10 @@ __rmw_return_loaned_message_from_subscription(
   const char * identifier,
   const rmw_subscription_t * subscription,
   void * loaned_message);
+
+RMW_FASTRTPS_CPP_PUBLIC
+bool
+__subscription_has_outstanding_loans(const rmw_subscription_t * subscription);
 
 RMW_FASTRTPS_CPP_PUBLIC
 rmw_ret_t

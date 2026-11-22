@@ -14,6 +14,7 @@
 
 #include <fastcdr/exceptions/Exception.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -25,6 +26,60 @@
 
 namespace rmw_fastrtps_cpp
 {
+
+RegionTypeSupport::RegionTypeSupport(
+  const rosidl_message_type_support_t * type_supports, const std::string & name)
+: rmw_fastrtps_shared_cpp::TypeSupport(type_supports)
+{
+  set_name(name);
+  max_serialized_type_size = 5;
+}
+
+size_t RegionTypeSupport::getEstimatedSerializedSize(const void * message, const void * impl) const
+{
+  const auto * callbacks = static_cast<const message_type_support_callbacks_t *>(impl);
+  return 4 + std::max<size_t>(1, callbacks->get_serialized_size(message));
+}
+
+bool RegionTypeSupport::serializeROSmessage(
+  const void * message, eprosima::fastcdr::Cdr & serializer, const void * impl) const
+{
+  const auto * callbacks = static_cast<const message_type_support_callbacks_t *>(impl);
+  serializer.serialize_encapsulation();
+  if (callbacks->get_serialized_size(message) == 0) {
+    serializer << static_cast<uint8_t>(0);
+    return true;
+  }
+  return callbacks->cdr_serialize(message, serializer);
+}
+
+bool RegionTypeSupport::deserializeROSmessage(
+  eprosima::fastcdr::Cdr & deserializer, void * message, const void * impl) const
+{
+  const auto * callbacks = static_cast<const message_type_support_callbacks_t *>(impl);
+  try {
+    deserializer.read_encapsulation();
+    char bounds = 0;
+    if (callbacks->max_serialized_size(bounds) == 0) {
+      uint8_t dummy = 0;
+      deserializer >> dummy;
+      return true;
+    }
+    return callbacks->cdr_deserialize(deserializer, message);
+  } catch (const eprosima::fastcdr::exception::Exception &) {
+    RMW_SET_ERROR_MSG("Fast CDR exception deserializing message");
+    return false;
+  } catch (const std::bad_alloc &) {
+    RMW_SET_ERROR_MSG("Out of memory deserializing message");
+    return false;
+  }
+}
+
+bool RegionTypeSupport::get_key_hash_from_ros_message(
+  void *, eprosima::fastdds::rtps::InstanceHandle_t *, bool, const void *) const
+{
+  return false;
+}
 
 TypeSupport::TypeSupport(
   const rosidl_message_type_support_t * type_supports

@@ -20,6 +20,9 @@ target_link_libraries(test_take_serialized
   rcutils::rcutils
   rmw::rmw
   rmw_fastrtps_cpp
+  rosidl_typesupport_xcdr_c::rosidl_typesupport_xcdr_c
+  rosidl_typesupport_xcdr_cpp_tests::rosidl_typesupport_xcdr_cpp_tests__rosidl_typesupport_cpp
+  rosidl_typesupport_xcdr_cpp_tests::rosidl_typesupport_xcdr_cpp_tests__rosidl_typesupport_xcdr_cpp
   test_msgs::test_msgs
 )
 

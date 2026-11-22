@@ -41,6 +41,26 @@ using TypeSupport_cpp = rmw_fastrtps_cpp::TypeSupport;
 using RequestTypeSupport_cpp = rmw_fastrtps_cpp::RequestTypeSupport;
 using ResponseTypeSupport_cpp = rmw_fastrtps_cpp::ResponseTypeSupport;
 
+namespace rmw_fastrtps_cpp
+{
+
+class RegionTypeSupport : public rmw_fastrtps_shared_cpp::TypeSupport
+{
+public:
+  RegionTypeSupport(const rosidl_message_type_support_t * type_supports, const std::string & name);
+  size_t getEstimatedSerializedSize(const void * message, const void * impl) const override;
+  bool serializeROSmessage(
+    const void * message, eprosima::fastcdr::Cdr & serializer, const void * impl) const override;
+  bool deserializeROSmessage(
+    eprosima::fastcdr::Cdr & deserializer, void * message, const void * impl) const override;
+  bool get_key_hash_from_ros_message(
+    void * message, eprosima::fastdds::rtps::InstanceHandle_t * handle, bool force_md5,
+    const void * impl) const override;
+  void register_type_object_representation() override {}
+};
+
+}  // namespace rmw_fastrtps_cpp
+
 inline std::string
 _create_type_name(
   std::string message_namespace,

@@ -69,13 +69,14 @@ rmw_fini_subscription_allocation(rmw_subscription_allocation_t * allocation)
   return RMW_RET_UNSUPPORTED;
 }
 
-rmw_subscription_t *
-rmw_create_subscription(
+static rmw_subscription_t *
+create_subscription_impl(
   const rmw_node_t * node,
   const rosidl_message_type_support_t * type_supports,
   const char * topic_name,
   const rmw_qos_profile_t * qos_policies,
-  const rmw_subscription_options_t * subscription_options)
+  const rmw_subscription_options_t * subscription_options,
+  const rosidl_runtime_c__message_context_t * context)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(node, nullptr);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
@@ -101,7 +102,7 @@ rmw_create_subscription(
     topic_name,
     &adapted_qos_policies,
     subscription_options,
-    false);  // use no keyed topic
+    false, context);  // use no keyed topic
   if (!subscription) {
     return nullptr;
   }
@@ -206,6 +207,31 @@ rmw_create_subscription(
   return subscription;
 }
 
+rmw_subscription_t *
+rmw_create_subscription(
+  const rmw_node_t * node,
+  const rosidl_message_type_support_t * type_supports,
+  const char * topic_name,
+  const rmw_qos_profile_t * qos_policies,
+  const rmw_subscription_options_t * subscription_options)
+{
+  return create_subscription_impl(
+    node, type_supports, topic_name, qos_policies, subscription_options, nullptr);
+}
+
+rmw_subscription_t *
+rmw_create_subscription_with_context(
+  const rmw_node_t * node,
+  const rosidl_message_type_support_t * type_supports,
+  const rosidl_runtime_c__message_context_t * context,
+  const char * topic_name,
+  const rmw_qos_profile_t * qos_policies,
+  const rmw_subscription_options_t * subscription_options)
+{
+  return create_subscription_impl(
+    node, type_supports, topic_name, qos_policies, subscription_options, context);
+}
+
 rmw_ret_t
 rmw_subscription_count_matched_publishers(
   const rmw_subscription_t * subscription,
@@ -217,6 +243,7 @@ rmw_subscription_count_matched_publishers(
     subscription->implementation_identifier,
     eprosima_fastrtps_identifier,
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher_count, RMW_RET_INVALID_ARGUMENT);
 
   return rmw_fastrtps_shared_cpp::__rmw_subscription_count_matched_publishers(
@@ -293,6 +320,13 @@ rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subscription)
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto info = static_cast<CustomSubscriberInfo *>(subscription->data);
+  if (info && info->xcdr_context_ &&
+    rmw_fastrtps_shared_cpp::__subscription_has_outstanding_loans(subscription))
+  {
+    RMW_SET_ERROR_MSG("cannot destroy subscription with outstanding loans");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+
   if (info && info->is_buffer_aware_) {
     {
       auto & state = *info->buffer_state_;

@@ -17,6 +17,7 @@
 
 #include <cassert>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -41,7 +42,8 @@ enum SerializedDataType
 {
   FASTDDS_SERIALIZED_DATA_TYPE_CDR_BUFFER,
   FASTDDS_SERIALIZED_DATA_TYPE_DYNAMIC_MESSAGE,
-  FASTDDS_SERIALIZED_DATA_TYPE_ROS_MESSAGE
+  FASTDDS_SERIALIZED_DATA_TYPE_ROS_MESSAGE,
+  FASTDDS_SERIALIZED_DATA_TYPE_XCDR_LOAN
 };
 
 // Publishers write method will receive a pointer to this struct
@@ -92,7 +94,18 @@ public:
     eprosima::fastdds::dds::DataRepresentationId_t data_representation) override;
 
   RMW_FASTRTPS_CPP_PUBLIC
+  bool serialize_ctx(
+    const std::shared_ptr<Context> & context, const void * data,
+    eprosima::fastdds::rtps::SerializedPayload_t & payload,
+    eprosima::fastdds::dds::DataRepresentationId_t representation) override;
+
+  RMW_FASTRTPS_CPP_PUBLIC
   bool deserialize(eprosima::fastdds::rtps::SerializedPayload_t & payload, void * data) override;
+
+  RMW_FASTRTPS_CPP_PUBLIC
+  bool deserialize_ctx(
+    const std::shared_ptr<Context> & context,
+    eprosima::fastdds::rtps::SerializedPayload_t & payload, void * data) override;
 
   RMW_FASTRTPS_CPP_PUBLIC
   uint32_t calculate_serialized_size(
@@ -101,10 +114,21 @@ public:
   override;
 
   RMW_FASTRTPS_CPP_PUBLIC
+  uint32_t calculate_serialized_size_ctx(
+    const std::shared_ptr<Context> & context, const void * data,
+    eprosima::fastdds::dds::DataRepresentationId_t representation) override;
+
+  RMW_FASTRTPS_CPP_PUBLIC
   void * create_data() override;
 
   RMW_FASTRTPS_CPP_PUBLIC
+  void * create_data_ctx(const std::shared_ptr<Context> & context) override;
+
+  RMW_FASTRTPS_CPP_PUBLIC
   void delete_data(void * data) override;
+
+  RMW_FASTRTPS_CPP_PUBLIC
+  void delete_data_ctx(const std::shared_ptr<Context> & context, void * data) override;
 
   RMW_FASTRTPS_CPP_PUBLIC
   inline bool is_bounded() const
@@ -120,6 +144,17 @@ public:
   {
     return is_plain_ && rep == eprosima::fastdds::dds::XCDR_DATA_REPRESENTATION;
   }
+
+  RMW_FASTRTPS_CPP_PUBLIC
+  bool is_bounded_ctx(const std::shared_ptr<Context> & context) const override;
+
+  RMW_FASTRTPS_CPP_PUBLIC
+  bool is_plain_ctx(
+    const std::shared_ptr<Context> & context,
+    eprosima::fastdds::dds::DataRepresentationId_t rep) const override;
+
+  RMW_FASTRTPS_CPP_PUBLIC
+  uint32_t get_max_serialized_size_ctx(const std::shared_ptr<Context> & context) override;
 
   RMW_FASTRTPS_CPP_PUBLIC void register_type_object_representation() override;
 

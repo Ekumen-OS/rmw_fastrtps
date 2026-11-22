@@ -94,6 +94,7 @@ private:
 namespace rmw_fastrtps_shared_cpp
 {
 struct LoanManager;
+struct XcdrContext;
 }  // namespace rmw_fastrtps_shared_cpp
 
 /// Metadata about a discovered buffer-aware publisher, keyed by GID.
@@ -129,6 +130,8 @@ struct CustomSubscriberInfo : public CustomEventInfo
   rmw_gid_t subscription_gid_{};
   const char * typesupport_identifier_{nullptr};
   std::shared_ptr<rmw_fastrtps_shared_cpp::LoanManager> loan_manager_;
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> xcdr_context_;
+  bool owns_subscriber_{false};
 
   // for re-create or delete content filtered topic
   const rmw_node_t * node_ {nullptr};

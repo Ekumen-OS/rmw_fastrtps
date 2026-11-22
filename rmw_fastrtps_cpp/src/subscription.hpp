@@ -30,7 +30,8 @@ create_subscription(
   const char * topic_name,
   const rmw_qos_profile_t * qos_policies,
   const rmw_subscription_options_t * subscription_options,
-  bool keyed);
+  bool keyed,
+  const rosidl_runtime_c__message_context_t * context = nullptr);
 }  // namespace rmw_fastrtps_cpp
 
 #endif  // SUBSCRIPTION_HPP_

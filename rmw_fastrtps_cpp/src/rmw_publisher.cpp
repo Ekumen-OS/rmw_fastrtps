@@ -49,6 +49,7 @@
 #include "buffer_backend_context.hpp"
 #include "buffer_endpoint_registry.hpp"
 #include "rosidl_buffer_backend_registry/backend_utils.hpp"
+#include "xcdr_publisher.hpp"
 
 extern "C"
 {
@@ -75,13 +76,14 @@ rmw_fini_publisher_allocation(rmw_publisher_allocation_t * allocation)
   return RMW_RET_UNSUPPORTED;
 }
 
-rmw_publisher_t *
-rmw_create_publisher(
+static rmw_publisher_t *
+create_publisher_impl(
   const rmw_node_t * node,
   const rosidl_message_type_support_t * type_supports,
   const char * topic_name,
   const rmw_qos_profile_t * qos_policies,
-  const rmw_publisher_options_t * publisher_options)
+  const rmw_publisher_options_t * publisher_options,
+  const rosidl_runtime_c__message_context_t * context)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(node, nullptr);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
@@ -108,7 +110,8 @@ rmw_create_publisher(
     type_supports,
     topic_name,
     &adapted_qos_policies,
-    publisher_options);
+    publisher_options,
+    context);
 
   if (!publisher) {
     return nullptr;
@@ -275,6 +278,31 @@ rmw_create_publisher(
   return publisher;
 }
 
+rmw_publisher_t *
+rmw_create_publisher(
+  const rmw_node_t * node,
+  const rosidl_message_type_support_t * type_supports,
+  const char * topic_name,
+  const rmw_qos_profile_t * qos_policies,
+  const rmw_publisher_options_t * publisher_options)
+{
+  return create_publisher_impl(node, type_supports, topic_name, qos_policies, publisher_options,
+    nullptr);
+}
+
+rmw_publisher_t *
+rmw_create_publisher_with_context(
+  const rmw_node_t * node,
+  const rosidl_message_type_support_t * type_supports,
+  const rosidl_runtime_c__message_context_t * context,
+  const char * topic_name,
+  const rmw_qos_profile_t * qos_policies,
+  const rmw_publisher_options_t * publisher_options)
+{
+  return create_publisher_impl(node, type_supports, topic_name, qos_policies, publisher_options,
+    context);
+}
+
 rmw_ret_t
 rmw_publisher_count_matched_subscriptions(
   const rmw_publisher_t * publisher,
@@ -329,8 +357,43 @@ rmw_borrow_loaned_message(
   const rosidl_message_type_support_t * type_support,
   void ** ros_message)
 {
+  if (publisher && publisher->implementation_identifier == eprosima_fastrtps_identifier &&
+    publisher->data && static_cast<CustomPublisherInfo *>(publisher->data)->xcdr_context_)
+  {
+    return rmw_borrow_loaned_message_with_context(publisher, type_support, nullptr, ros_message);
+  }
   return rmw_fastrtps_shared_cpp::__rmw_borrow_loaned_message(
     eprosima_fastrtps_identifier, publisher, type_support, ros_message);
+}
+
+rmw_ret_t
+rmw_borrow_loaned_message_with_context(
+  const rmw_publisher_t * publisher,
+  const rosidl_message_type_support_t * type_support,
+  const rosidl_runtime_c__message_context_t * context,
+  void ** ros_message)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    publisher, publisher->implementation_identifier, eprosima_fastrtps_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RMW_CHECK_ARGUMENT_FOR_NULL(type_support, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
+  if (*ros_message) {
+    RMW_SET_ERROR_MSG("loan output must be null");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  auto * info = static_cast<CustomPublisherInfo *>(publisher->data);
+  RMW_CHECK_ARGUMENT_FOR_NULL(info, RMW_RET_INVALID_ARGUMENT);
+  if (!info->xcdr_context_) {
+    if (!context) {
+      return rmw_fastrtps_shared_cpp::__rmw_borrow_loaned_message(
+        eprosima_fastrtps_identifier, publisher, type_support, ros_message);
+    }
+    RMW_SET_ERROR_MSG("per-loan contexts require an XCDR publisher");
+    return RMW_RET_UNSUPPORTED;
+  }
+  return rmw_fastrtps_cpp::borrow_xcdr_message(info, type_support, context, ros_message);
 }
 
 rmw_ret_t
@@ -338,6 +401,13 @@ rmw_return_loaned_message_from_publisher(
   const rmw_publisher_t * publisher,
   void * loaned_message)
 {
+  if (publisher && publisher->implementation_identifier == eprosima_fastrtps_identifier &&
+    publisher->data && static_cast<CustomPublisherInfo *>(publisher->data)->xcdr_context_)
+  {
+    RMW_CHECK_ARGUMENT_FOR_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+    return rmw_fastrtps_cpp::return_xcdr_message(
+      static_cast<CustomPublisherInfo *>(publisher->data), loaned_message);
+  }
   return rmw_fastrtps_shared_cpp::__rmw_return_loaned_message_from_publisher(
     eprosima_fastrtps_identifier, publisher, loaned_message);
 }
@@ -359,6 +429,13 @@ rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto info = static_cast<CustomPublisherInfo *>(publisher->data);
+  if (info && info->xcdr_context_) {
+    std::lock_guard<std::mutex> lock(info->xcdr_loan_mutex_);
+    if (!info->xcdr_loans_.empty()) {
+      RMW_SET_ERROR_MSG("cannot destroy publisher with outstanding XCDR loans");
+      return RMW_RET_INVALID_ARGUMENT;
+    }
+  }
   if (info && info->is_buffer_aware_) {
     auto & state = *info->buffer_state_;
     std::vector<std::shared_ptr<BufferPublisherEndpoint>> endpoints_to_destroy;

@@ -69,6 +69,8 @@
 #include "tracetools/tracetools.h"
 
 #include "type_support_common.hpp"
+#include "xcdr_context.hpp"
+#include "rosidl_typesupport_xcdr_c/message_type_support.h"
 
 using PropertyPolicyHelper = eprosima::fastdds::rtps::PropertyPolicyHelper;
 
@@ -127,7 +129,8 @@ __create_subscription(
   const char * topic_name,
   const rmw_qos_profile_t * qos_policies,
   const rmw_subscription_options_t * subscription_options,
-  bool keyed);
+  bool keyed,
+  const rosidl_runtime_c__message_context_t * context);
 
 
 // =================================================================================================
@@ -138,7 +141,8 @@ create_subscription(
   const char * topic_name,
   const rmw_qos_profile_t * qos_policies,
   const rmw_subscription_options_t * subscription_options,
-  bool keyed)
+  bool keyed,
+  const rosidl_runtime_c__message_context_t * context)
 {
   /////
   // Check input parameters
@@ -178,8 +182,8 @@ create_subscription(
   // Get RMW Type Support
 
   // Short-circuit for runtime-type subscriptions
-  const rosidl_message_type_support_t * type_support = get_message_typesupport_handle(
-    type_supports, rosidl_get_dynamic_typesupport_identifier());
+  const rosidl_message_type_support_t * type_support = context ? nullptr :
+    get_message_typesupport_handle(type_supports, rosidl_get_dynamic_typesupport_identifier());
   if (type_support) {
     return __create_dynamic_subscription(
       participant_info, type_support, topic_name, qos_policies, subscription_options, keyed);
@@ -189,7 +193,7 @@ create_subscription(
 
   return __create_subscription(
     participant_info, type_supports,
-    topic_name, qos_policies, subscription_options, keyed);
+    topic_name, qos_policies, subscription_options, keyed, context);
 }
 
 // =================================================================================================
@@ -528,7 +532,8 @@ __create_subscription(
   const char * topic_name,
   const rmw_qos_profile_t * qos_policies,
   const rmw_subscription_options_t * subscription_options,
-  bool keyed)
+  bool keyed,
+  const rosidl_runtime_c__message_context_t * context)
 {
   const rosidl_message_type_support_t * type_support = get_message_typesupport_handle(
     type_supports, RMW_FASTRTPS_CPP_TYPESUPPORT_C);
@@ -537,15 +542,13 @@ __create_subscription(
     rcutils_reset_error();
     type_support = get_message_typesupport_handle(
       type_supports, RMW_FASTRTPS_CPP_TYPESUPPORT_CPP);
-    if (!type_support) {
-      rcutils_error_string_t error_string = rcutils_get_error_string();
-      rcutils_reset_error();
-      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
-        "Type support not from this implementation. Got:\n"
-        "    %s\n"
-        "    %s\n"
-        "while fetching it",
-        prev_error_string.str, error_string.str);
+    (void)prev_error_string;
+  }
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> xcdr;
+  if (context || !type_support) {
+    rcutils_reset_error();
+    xcdr = rmw_fastrtps_shared_cpp::XcdrContext::create(type_supports, context, false);
+    if (!xcdr) {
       return nullptr;
     }
   }
@@ -556,8 +559,12 @@ __create_subscription(
   // Find and check existing topic and type
 
   // Create Topic and Type names
-  auto callbacks = static_cast<const message_type_support_callbacks_t *>(type_support->data);
-  std::string type_name = _create_type_name(callbacks);
+  auto callbacks = type_support ?
+    static_cast<const message_type_support_callbacks_t *>(type_support->data) : nullptr;
+  const auto * xcdr_callbacks = xcdr ?
+    static_cast<const rosidl_message_xcdr_type_support_t *>(xcdr->base->data) : nullptr;
+  std::string type_name = callbacks ? _create_type_name(callbacks) :
+    _create_type_name(xcdr_callbacks->message_namespace, xcdr_callbacks->message_name);
   auto topic_name_mangled =
     _create_topic_name(qos_policies, ros_topic_prefix, topic_name).to_string();
 
@@ -580,6 +587,23 @@ __create_subscription(
   // Get Participant and Subscriber
   eprosima::fastdds::dds::DomainParticipant * dds_participant = participant_info->participant_;
   eprosima::fastdds::dds::Subscriber * subscriber = participant_info->subscriber_;
+  if (xcdr) {
+    auto parent_qos = subscriber->get_qos();
+    parent_qos.entity_factory().autoenable_created_entities = false;
+    subscriber = dds_participant->create_subscriber(parent_qos);
+    if (!subscriber) {
+      RMW_SET_ERROR_MSG("failed to create XCDR DDS subscriber");
+      return nullptr;
+    }
+  }
+  auto cleanup_parent = rcpputils::make_scope_exit(
+    [dds_participant, subscriber, xcdr]() {
+      if (xcdr && eprosima::fastdds::dds::RETCODE_OK !=
+      dds_participant->delete_subscriber(subscriber))
+      {
+        RMW_SAFE_FWRITE_TO_STDERR("failed to clean up XCDR DDS subscriber\n");
+      }
+    });
 
   /////
   // Create the custom Subscriber struct (info)
@@ -599,13 +623,19 @@ __create_subscription(
       delete info;
     });
 
-  info->typesupport_identifier_ = type_support->typesupport_identifier;
+  info->typesupport_identifier_ =
+    type_support ? type_support->typesupport_identifier : xcdr->base->typesupport_identifier;
   info->type_support_impl_ = callbacks;
+  info->xcdr_context_ = xcdr;
+  info->owns_subscriber_ = static_cast<bool>(xcdr);
 
   /////
   // Create the Type Support struct
   if (!fastdds_type) {
-    auto tsupport = new (std::nothrow) MessageTypeSupport_cpp(callbacks, type_supports);
+    rmw_fastrtps_shared_cpp::TypeSupport * tsupport = callbacks ?
+      static_cast<rmw_fastrtps_shared_cpp::TypeSupport *>(
+      new (std::nothrow) MessageTypeSupport_cpp(callbacks, type_supports)) :
+      new (std::nothrow) rmw_fastrtps_cpp::RegionTypeSupport(type_supports, type_name);
     if (!tsupport) {
       RMW_SET_ERROR_MSG("create_subscription() failed to allocate MessageTypeSupport");
       return nullptr;
@@ -613,6 +643,10 @@ __create_subscription(
 
     // Transfer ownership to fastdds_type
     fastdds_type.reset(tsupport);
+  }
+  if (xcdr && !dynamic_cast<rmw_fastrtps_shared_cpp::TypeSupport *>(fastdds_type.get())) {
+    RMW_SET_ERROR_MSG("existing DDS type does not support XCDR contexts");
+    return nullptr;
   }
 
   if (keyed && !fastdds_type->is_compute_key_provided) {
@@ -627,6 +661,10 @@ __create_subscription(
   info->type_support_ = fastdds_type;
 
   info->type_support_->register_type_object_representation();
+  if (callbacks && dynamic_cast<rmw_fastrtps_cpp::RegionTypeSupport *>(fastdds_type.get())) {
+    MessageTypeSupport_cpp ordinary_type(callbacks, type_supports);
+    ordinary_type.register_type_object_representation();
+  }
 
   /////
   // Create Listener
@@ -703,7 +741,11 @@ __create_subscription(
   }
 
   // Resolve the effective QoS before deciding whether to enable buffer endpoints.
-  const bool has_buffer_fields = callbacks->has_buffer_fields;
+  const bool has_buffer_fields = callbacks && callbacks->has_buffer_fields;
+  if (xcdr && has_buffer_fields) {
+    RMW_SET_ERROR_MSG("XCDR contexts with buffer-aware fields are not supported");
+    return nullptr;
+  }
   if (!get_datareader_qos(
       *qos_policies, *type_supports->get_type_hash_func(type_supports),
       reader_qos, nullptr, nullptr))
@@ -839,6 +881,13 @@ __create_subscription(
     {
       subscriber->delete_datareader(info->data_reader_);
     });
+  if (xcdr &&
+    (eprosima::fastdds::dds::RETCODE_OK != info->data_reader_->set_type_support_context(xcdr) ||
+    eprosima::fastdds::dds::RETCODE_OK != info->data_reader_->enable()))
+  {
+    RMW_SET_ERROR_MSG("failed to enable XCDR data reader");
+    return nullptr;
+  }
 
   /////
   // Create RMW GID
@@ -973,6 +1022,7 @@ __create_subscription(
   cleanup_rmw_subscription.cancel();
   cleanup_datareader.cancel();
   cleanup_info.cancel();
+  cleanup_parent.cancel();
 
   TRACETOOLS_TRACEPOINT(
     rmw_subscription_init,

@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -56,6 +57,8 @@
 #include "tracetools/tracetools.h"
 
 #include "type_support_common.hpp"
+#include "xcdr_context.hpp"
+#include "rosidl_typesupport_xcdr_c/message_type_support.h"
 
 rmw_publisher_t *
 rmw_fastrtps_cpp::create_publisher(
@@ -63,7 +66,8 @@ rmw_fastrtps_cpp::create_publisher(
   const rosidl_message_type_support_t * type_supports,
   const char * topic_name,
   const rmw_qos_profile_t * qos_policies,
-  const rmw_publisher_options_t * publisher_options)
+  const rmw_publisher_options_t * publisher_options,
+  const rosidl_runtime_c__message_context_t * context)
 {
   /////
   // Check input parameters
@@ -115,15 +119,19 @@ rmw_fastrtps_cpp::create_publisher(
     rcutils_reset_error();
     type_support = get_message_typesupport_handle(
       type_supports, RMW_FASTRTPS_CPP_TYPESUPPORT_CPP);
-    if (!type_support) {
+    if (!type_support && !context) {
       rcutils_error_string_t error_string = rcutils_get_error_string();
       rcutils_reset_error();
-      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
-        "Type support not from this implementation. Got:\n"
-        "    %s\n"
-        "    %s\n"
-        "while fetching it",
-        prev_error_string.str, error_string.str);
+      (void)prev_error_string;
+      (void)error_string;
+    }
+  }
+
+  std::shared_ptr<rmw_fastrtps_shared_cpp::XcdrContext> xcdr;
+  if (context || !type_support) {
+    rcutils_reset_error();
+    xcdr = rmw_fastrtps_shared_cpp::XcdrContext::create(type_supports, context, true);
+    if (!xcdr) {
       return nullptr;
     }
   }
@@ -134,8 +142,12 @@ rmw_fastrtps_cpp::create_publisher(
   // Find and check existing topic and type
 
   // Create Topic and Type names
-  auto callbacks = static_cast<const message_type_support_callbacks_t *>(type_support->data);
-  std::string type_name = _create_type_name(callbacks);
+  auto callbacks = type_support ?
+    static_cast<const message_type_support_callbacks_t *>(type_support->data) : nullptr;
+  const auto * xcdr_callbacks = xcdr ?
+    static_cast<const rosidl_message_xcdr_type_support_t *>(xcdr->base->data) : nullptr;
+  std::string type_name = callbacks ? _create_type_name(callbacks) :
+    _create_type_name(xcdr_callbacks->message_namespace, xcdr_callbacks->message_name);
   auto topic_name_mangled =
     _create_topic_name(qos_policies, ros_topic_prefix, topic_name).to_string();
 
@@ -158,6 +170,23 @@ rmw_fastrtps_cpp::create_publisher(
   // Get Participant and Publisher
   eprosima::fastdds::dds::DomainParticipant * dds_participant = participant_info->participant_;
   eprosima::fastdds::dds::Publisher * publisher = participant_info->publisher_;
+  if (xcdr) {
+    auto parent_qos = publisher->get_qos();
+    parent_qos.entity_factory().autoenable_created_entities = false;
+    publisher = dds_participant->create_publisher(parent_qos);
+    if (!publisher) {
+      RMW_SET_ERROR_MSG("failed to create XCDR DDS publisher");
+      return nullptr;
+    }
+  }
+  auto cleanup_parent = rcpputils::make_scope_exit(
+    [dds_participant, publisher, xcdr]() {
+      if (xcdr && eprosima::fastdds::dds::RETCODE_OK !=
+      dds_participant->delete_publisher(publisher))
+      {
+        RMW_SAFE_FWRITE_TO_STDERR("failed to clean up XCDR DDS publisher\n");
+      }
+    });
 
   /////
   // Create the custom Publisher struct (info)
@@ -176,20 +205,28 @@ rmw_fastrtps_cpp::create_publisher(
       delete info;
     });
 
-  info->typesupport_identifier_ = type_support->typesupport_identifier;
+  info->typesupport_identifier_ =
+    type_support ? type_support->typesupport_identifier : xcdr->base->typesupport_identifier;
   info->type_support_impl_ = callbacks;
+  info->xcdr_context_ = xcdr;
 
   /////
   // Create the Type Support struct
   if (!fastdds_type) {
-    auto tsupport = new (std::nothrow) MessageTypeSupport_cpp(callbacks, type_supports);
+    rmw_fastrtps_shared_cpp::TypeSupport * tsupport = callbacks ?
+      static_cast<rmw_fastrtps_shared_cpp::TypeSupport *>(
+      new (std::nothrow) MessageTypeSupport_cpp(callbacks, type_supports)) :
+      new (std::nothrow) rmw_fastrtps_cpp::RegionTypeSupport(type_supports, type_name);
     if (!tsupport) {
       RMW_SET_ERROR_MSG("create_publisher() failed to allocate MessageTypeSupport");
       return nullptr;
     }
-
     // Transfer ownership to fastdds_type
     fastdds_type.reset(tsupport);
+  }
+  if (xcdr && !dynamic_cast<rmw_fastrtps_shared_cpp::TypeSupport *>(fastdds_type.get())) {
+    RMW_SET_ERROR_MSG("existing DDS type does not support XCDR contexts");
+    return nullptr;
   }
 
   if (eprosima::fastdds::dds::RETCODE_OK != fastdds_type.register_type(dds_participant)) {
@@ -199,6 +236,10 @@ rmw_fastrtps_cpp::create_publisher(
   info->type_support_ = fastdds_type;
 
   info->type_support_->register_type_object_representation();
+  if (callbacks && dynamic_cast<rmw_fastrtps_cpp::RegionTypeSupport *>(fastdds_type.get())) {
+    MessageTypeSupport_cpp ordinary_type(callbacks, type_supports);
+    ordinary_type.register_type_object_representation();
+  }
 
   /////
   // Create Listener
@@ -257,7 +298,11 @@ rmw_fastrtps_cpp::create_publisher(
   }
 
   // Resolve the effective QoS before deciding whether to enable buffer endpoints.
-  const bool has_buffer_fields = callbacks->has_buffer_fields;
+  const bool has_buffer_fields = callbacks && callbacks->has_buffer_fields;
+  if (xcdr && has_buffer_fields) {
+    RMW_SET_ERROR_MSG("XCDR contexts with buffer-aware fields are not supported");
+    return nullptr;
+  }
   if (!get_datawriter_qos(
       *qos_policies, *type_supports->get_type_hash_func(type_supports),
       writer_qos, nullptr, nullptr))
@@ -317,17 +362,23 @@ rmw_fastrtps_cpp::create_publisher(
     RMW_SET_ERROR_MSG("create_publisher() could not create data writer");
     return nullptr;
   }
+  auto cleanup_datawriter = rcpputils::make_scope_exit(
+    [publisher, info]() {
+      publisher->delete_datawriter(info->data_writer_);
+    });
+  if (xcdr &&
+    (eprosima::fastdds::dds::RETCODE_OK != info->data_writer_->set_type_support_context(xcdr) ||
+    eprosima::fastdds::dds::RETCODE_OK != info->data_writer_->enable()))
+  {
+    RMW_SET_ERROR_MSG("failed to enable XCDR data writer");
+    return nullptr;
+  }
 
   // Set the StatusCondition to none to prevent triggering via WaitSets
   info->data_writer_->get_statuscondition().set_enabled_statuses(
     eprosima::fastdds::dds::StatusMask::none());
 
   // lambda to delete datawriter
-  auto cleanup_datawriter = rcpputils::make_scope_exit(
-    [publisher, info]() {
-      publisher->delete_datawriter(info->data_writer_);
-    });
-
   /////
   // Create RMW GID
   info->publisher_gid = rmw_fastrtps_shared_cpp::create_rmw_gid(
@@ -347,7 +398,8 @@ rmw_fastrtps_cpp::create_publisher(
     });
 
   // The type support in the RMW implementation is always XCDR1.
-  rmw_publisher->can_loan_messages =
+  rmw_publisher->can_loan_messages = xcdr ?
+    info->type_support_->is_plain_ctx(xcdr, eprosima::fastdds::dds::XCDR_DATA_REPRESENTATION) :
     info->type_support_->is_plain(eprosima::fastdds::dds::XCDR_DATA_REPRESENTATION);
   rmw_publisher->implementation_identifier = eprosima_fastrtps_identifier;
   rmw_publisher->data = info;
@@ -427,6 +479,8 @@ rmw_fastrtps_cpp::create_publisher(
       "Created buffer-aware publisher on '%s'", topic_name);
   }
 
+  info->owned_publisher_ = xcdr ? publisher : nullptr;
+  cleanup_parent.cancel();
   cleanup_rmw_publisher.cancel();
   cleanup_datawriter.cancel();
   cleanup_info.cancel();
