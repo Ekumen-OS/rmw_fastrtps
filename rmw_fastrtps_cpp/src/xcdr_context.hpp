@@ -32,7 +32,7 @@ struct RMW_FASTRTPS_CPP_PUBLIC XcdrContext : eprosima::fastdds::dds::TopicDataTy
   static std::shared_ptr<XcdrContext> create(
     const rosidl_message_type_support_t * type_support,
     const rosidl_runtime_c__message_context_t * context,
-    bool writer);
+    bool writer, bool * unsupported = nullptr);
 
   const rosidl_message_type_support_t * handle() const
   {

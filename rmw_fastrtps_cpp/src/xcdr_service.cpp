@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <memory>
 #include <new>
 
@@ -36,6 +37,33 @@ namespace
 using rmw_fastrtps_shared_cpp::LoanManager;
 using rmw_fastrtps_shared_cpp::SerializedData;
 using rmw_fastrtps_shared_cpp::XcdrContext;
+
+bool
+writer_supports_region_loans(
+  const std::shared_ptr<XcdrContext> & context,
+  const eprosima::fastdds::dds::DataWriter * writer)
+{
+  if (!context || !writer || context->max_size < 4) {
+    return false;
+  }
+  const auto & representations = writer->get_qos().representation().m_value;
+  return representations.empty() ||
+         representations.front() == eprosima::fastdds::dds::XCDR_DATA_REPRESENTATION;
+}
+
+bool
+reader_supports_region_loans(const eprosima::fastdds::dds::DataReader * reader)
+{
+  if (!reader) {
+    return false;
+  }
+  const auto & representations = reader->get_qos().representation().m_value;
+  return !representations.empty() &&
+         std::all_of(
+    representations.begin(), representations.end(), [](auto representation) {
+      return representation == eprosima::fastdds::dds::XCDR_DATA_REPRESENTATION;
+    });
+}
 
 rmw_ret_t
 return_reader_loan(
@@ -226,6 +254,38 @@ cleanup_xcdr_reader_loans(
 
 extern "C"
 {
+rmw_ret_t
+rmw_region_client_can_loan_messages(const rmw_client_t * client, bool * available)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(client, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(available, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    client, client->implementation_identifier, eprosima_fastrtps_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  auto info = static_cast<CustomClientInfo *>(client->data);
+  RMW_CHECK_ARGUMENT_FOR_NULL(info, RMW_RET_INVALID_ARGUMENT);
+  *available = info->writer_loans_ && info->reader_loans_ && info->response_context_ &&
+    reader_supports_region_loans(info->response_reader_) &&
+    writer_supports_region_loans(info->request_context_, info->request_writer_);
+  return RMW_RET_OK;
+}
+
+rmw_ret_t
+rmw_region_service_can_loan_messages(const rmw_service_t * service, bool * available)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(service, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(available, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    service, service->implementation_identifier, eprosima_fastrtps_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  auto info = static_cast<CustomServiceInfo *>(service->data);
+  RMW_CHECK_ARGUMENT_FOR_NULL(info, RMW_RET_INVALID_ARGUMENT);
+  *available = info->writer_loans_ && info->reader_loans_ && info->request_context_ &&
+    reader_supports_region_loans(info->request_reader_) &&
+    writer_supports_region_loans(info->response_context_, info->response_writer_);
+  return RMW_RET_OK;
+}
+
 rmw_ret_t
 rmw_borrow_loaned_request(
   const rmw_client_t * client, const rosidl_runtime_c__message_context_t * context, void ** request)

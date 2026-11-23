@@ -45,6 +45,7 @@ find_package(rosidl_typesupport_introspection_c REQUIRED)
 find_package(rosidl_typesupport_introspection_cpp REQUIRED)
 find_package(rosidl_buffer_backend_registry REQUIRED)
 find_package(rosidl_typesupport_xcdr_c REQUIRED)
+find_package(rosidl_typesupport_xcdr_cpp REQUIRED)
 
 add_library(rmw_fastrtps_cpp
   src/buffer_backend_loader.cpp
@@ -164,6 +165,7 @@ target_link_libraries(rmw_fastrtps_cpp PRIVATE
   rosidl_typesupport_introspection_c::rosidl_typesupport_introspection_c
   rosidl_typesupport_introspection_cpp::rosidl_typesupport_introspection_cpp
   rosidl_typesupport_xcdr_c::rosidl_typesupport_xcdr_c
+  rosidl_typesupport_xcdr_cpp::rosidl_typesupport_xcdr_cpp
   tracetools::tracetools
 )
 

@@ -23,8 +23,12 @@
 
 #include "rcutils/error_handling.h"
 #include "rmw/error_handling.h"
+#include "rmw/impl/cpp/macros.hpp"
+#include "rmw/rmw.h"
 #include "rmw_fastrtps_shared_cpp/TypeSupport.hpp"
 #include "rosidl_typesupport_xcdr_c/message_type_support.h"
+#include "rosidl_typesupport_xcdr_cpp/identifier.hpp"
+#include "rosidl_typesupport_xcdr_cpp/message_type_support.hpp"
 
 namespace rmw_fastrtps_shared_cpp
 {
@@ -33,8 +37,11 @@ std::shared_ptr<XcdrContext>
 XcdrContext::create(
   const rosidl_message_type_support_t * type_support,
   const rosidl_runtime_c__message_context_t * context,
-  bool is_writer)
+  bool is_writer, bool * unsupported)
 {
+  if (unsupported) {
+    *unsupported = false;
+  }
   if (!type_support) {
     RMW_SET_ERROR_MSG("XCDR type support is null");
     return nullptr;
@@ -61,7 +68,15 @@ XcdrContext::create(
     return nullptr;
   }
   const auto * callbacks = static_cast<const rosidl_message_xcdr_type_support_t *>(base->data);
-  if (!callbacks || !callbacks->supports_region_loans) {
+  if (!callbacks) {
+    RMW_SET_ERROR_MSG("XCDR type support callbacks are null");
+    return nullptr;
+  }
+  if (!callbacks->supports_region_loans) {
+    if (unsupported) {
+      *unsupported = true;
+      return nullptr;
+    }
     RMW_SET_ERROR_MSG("XCDR contexts require unkeyed region-view type support");
     return nullptr;
   }
@@ -115,6 +130,19 @@ XcdrContext::create(
     RMW_SET_ERROR_MSG("XCDR message size exceeds Fast DDS limits");
     return nullptr;
   }
+  if (is_writer) {
+    bool bounded = false;
+    if (std::strcmp(result->handle()->typesupport_identifier,
+        rosidl_typesupport_xcdr_cpp__identifier) == 0 &&
+      rosidl_typesupport_xcdr_cpp::region_layout_is_bounded(
+        result->handle(), &bounded) != RCUTILS_RET_OK)
+    {
+      return nullptr;
+    }
+    if (!bounded) {
+      size = 0;
+    }
+  }
   result->max_size = static_cast<uint32_t>(size);
   return result;
 }
@@ -151,7 +179,7 @@ create_xcdr_refinement(
   }
   rosidl_runtime_c__message_context_t effective{candidate};
   refinement = XcdrContext::create(endpoint->base, &effective, endpoint->writer);
-  return refinement ? RMW_RET_OK : RMW_RET_UNSUPPORTED;
+  return refinement ? RMW_RET_OK : RMW_RET_ERROR;
 }
 
 bool
@@ -344,3 +372,47 @@ TypeSupport::get_max_serialized_size_ctx(const std::shared_ptr<Context> & contex
 }
 
 }  // namespace rmw_fastrtps_shared_cpp
+
+extern "C"
+rmw_ret_t
+rmw_region_loan_type_support_available(
+  rmw_region_loan_role_t role,
+  const rosidl_message_type_support_t * first_type,
+  const rosidl_runtime_c__message_context_t * first_context,
+  const rosidl_message_type_support_t * second_type,
+  const rosidl_runtime_c__message_context_t * second_context,
+  bool * available)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(first_type, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(available, RMW_RET_INVALID_ARGUMENT);
+  const bool topic = role == RMW_REGION_LOAN_PUBLISHER || role == RMW_REGION_LOAN_SUBSCRIPTION;
+  if (topic ? (second_type || second_context) :
+    ((role != RMW_REGION_LOAN_CLIENT && role != RMW_REGION_LOAN_SERVICE) || !second_type))
+  {
+    RMW_SET_ERROR_MSG("invalid region loan role or type arguments");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  const bool first_writer = role == RMW_REGION_LOAN_PUBLISHER || role == RMW_REGION_LOAN_CLIENT;
+  bool unsupported = false;
+  auto first = rmw_fastrtps_shared_cpp::XcdrContext::create(
+    first_type, first_context, first_writer, &unsupported);
+  if (!first && !unsupported) {
+    return RMW_RET_ERROR;
+  }
+  bool supported = first && (!first_writer || first->max_size);
+  if (!topic) {
+    const bool second_writer = role == RMW_REGION_LOAN_SERVICE;
+    auto second = rmw_fastrtps_shared_cpp::XcdrContext::create(
+      second_type, second_context, second_writer, &unsupported);
+    if (!second) {
+      if (unsupported) {
+        *available = false;
+        return RMW_RET_OK;
+      }
+      return RMW_RET_ERROR;
+    }
+    supported = supported && (!second_writer || second->max_size);
+  }
+  *available = supported;
+  return RMW_RET_OK;
+}
