@@ -251,18 +251,18 @@ cleanup_xcdr_writer_loans(CustomPublisherInfo * info)
 
 rmw_ret_t
 publish_xcdr_message(
-  const rmw_publisher_t * publisher, CustomPublisherInfo * info, void * message)
+  const rmw_publisher_t * publisher, CustomPublisherInfo * info, void ** message)
 {
   void * sample = nullptr;
-  void * view = message;
-  auto ret = prepare_xcdr_message(info, &view, &sample);
+  [[maybe_unused]] auto * view = *message;
+  auto ret = prepare_xcdr_message(info, message, &sample);
   if (ret != RMW_RET_OK) {
     return ret;
   }
   eprosima::fastdds::dds::Time_t stamp;
   eprosima::fastdds::dds::Time_t::now(stamp);
   info->publish_count_.fetch_add(1);
-  TRACETOOLS_TRACEPOINT(rmw_publish, publisher, message, stamp.to_ns());
+  TRACETOOLS_TRACEPOINT(rmw_publish, publisher, view, stamp.to_ns());
   if (eprosima::fastdds::dds::RETCODE_OK != info->data_writer_->write_w_timestamp(
       sample, eprosima::fastdds::dds::HANDLE_NIL, stamp))
   {

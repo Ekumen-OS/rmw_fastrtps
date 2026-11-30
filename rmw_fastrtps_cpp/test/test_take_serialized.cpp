@@ -1298,7 +1298,14 @@ TEST_F(TestTakeSerialized, constrained_xcdr_publisher_loan_to_ordinary_variable_
     << rmw_get_error_string().str;
   ASSERT_NE(nullptr, raw);
   static_cast<View *>(raw)->name() = "abc";
-  EXPECT_EQ(RMW_RET_ERROR, rmw_publish_loaned_message(publisher, raw, nullptr));
+  // An unrecognized pointer is rejected without transfer; a recognized loan
+  // that violates the refinement is consumed, although neither call publishes.
+  void * foreign = &limits;
+  EXPECT_EQ(RMW_RET_INVALID_ARGUMENT, rmw_publish_region_loan(publisher, &foreign));
+  EXPECT_EQ(&limits, foreign);
+  rmw_reset_error();
+  EXPECT_EQ(RMW_RET_ERROR, rmw_publish_region_loan(publisher, &raw));
+  EXPECT_EQ(nullptr, raw);
   rmw_reset_error();
   raw = nullptr;
   ASSERT_EQ(RMW_RET_OK, rmw_borrow_loaned_message(publisher, handle, &raw))

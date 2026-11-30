@@ -35,7 +35,7 @@ rmw_ret_t finish_xcdr_sample(CustomPublisherInfo * info, void * sample, bool sen
 rmw_ret_t cleanup_xcdr_writer_loans(CustomPublisherInfo * info);
 
 rmw_ret_t publish_xcdr_message(
-  const rmw_publisher_t * publisher, CustomPublisherInfo * info, void * message);
+  const rmw_publisher_t * publisher, CustomPublisherInfo * info, void ** message);
 
 }  // namespace rmw_fastrtps_cpp
 

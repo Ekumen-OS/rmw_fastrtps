@@ -316,9 +316,26 @@ rmw_publish_loaned_message(
   {
     RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
     return rmw_fastrtps_cpp::publish_xcdr_message(
-      publisher, static_cast<CustomPublisherInfo *>(publisher->data), ros_message);
+      publisher, static_cast<CustomPublisherInfo *>(publisher->data), &ros_message);
   }
   return rmw_fastrtps_shared_cpp::__rmw_publish_loaned_message(
     eprosima_fastrtps_identifier, publisher, ros_message, allocation);
+}
+
+rmw_ret_t
+rmw_publish_region_loan(const rmw_publisher_t * publisher, void ** message)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    publisher, publisher->implementation_identifier, eprosima_fastrtps_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RMW_CHECK_ARGUMENT_FOR_NULL(message, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(*message, RMW_RET_INVALID_ARGUMENT);
+  auto * info = static_cast<CustomPublisherInfo *>(publisher->data);
+  if (!info || !info->xcdr_context_) {
+    RMW_SET_ERROR_MSG("publisher does not support region loans");
+    return RMW_RET_UNSUPPORTED;
+  }
+  return rmw_fastrtps_cpp::publish_xcdr_message(publisher, info, message);
 }
 }  // extern "C"
