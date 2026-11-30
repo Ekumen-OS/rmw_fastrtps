@@ -201,6 +201,9 @@ prepare_xcdr_message(CustomPublisherInfo * info, void ** message, void ** sample
     RMW_SET_ERROR_MSG("compacted XCDR view does not match its writer loan");
     return RMW_RET_ERROR;
   }
+  // Fast DDS sends the original loan length. Compaction can leave old field
+  // contents beyond the logical end, even on a zero-initialized loan.
+  std::fill(blob + compacted.size, blob + endpoint->max_size, uint8_t{0});
   *sample = it->sample;
   return RMW_RET_OK;
 }

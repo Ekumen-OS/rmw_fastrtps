@@ -1316,21 +1316,41 @@ TEST_F(TestTakeSerialized, constrained_xcdr_publisher_loan_to_ordinary_variable_
   auto * view = static_cast<View *>(raw);
   view->id() = 42;
   view->name() = "abc";
+  const size_t reserved = view->backing_storage().size();
+  view->data().resize(5);
+  view->data()[4] = 0xff;
   view->data().resize(3);
   view->data()[0] = 1;
   view->data()[1] = 2;
   view->data()[2] = 3;
   ASSERT_EQ(RMW_RET_OK, rmw_publish_loaned_message(publisher, raw, nullptr))
     << rmw_get_error_string().str;
-  Plain plain;
+  auto wire = rmw_get_zero_initialized_serialized_message();
+  auto allocator = rcutils_get_default_allocator();
+  ASSERT_EQ(RMW_RET_OK, rmw_serialized_message_init(&wire, 0, &allocator));
+  OSRF_TESTING_TOOLS_CPP_SCOPE_EXIT(
+  {
+    EXPECT_EQ(RMW_RET_OK, rmw_serialized_message_fini(&wire));
+  });
   bool taken = false;
   for (int i = 0; i < 100 && !taken; ++i) {
-    ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &plain, &taken, nullptr)) << rmw_get_error_string().str;
+    ASSERT_EQ(RMW_RET_OK, rmw_take_serialized_message(sub, &wire, &taken, nullptr))
+      << rmw_get_error_string().str;
     if (!taken) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
   }
   ASSERT_TRUE(taken);
+  // Encapsulation, id, string length, "abc\0", sequence length, three bytes.
+  constexpr size_t used = 4 + 4 + 4 + 4 + 4 + 3;
+  ASSERT_LT(used, reserved);
+  ASSERT_EQ(reserved, wire.buffer_length);
+  for (size_t i = used; i < wire.buffer_length; ++i) {
+    EXPECT_EQ(0u, wire.buffer[i]) << "trailing byte " << i;
+  }
+  Plain plain;
+  ASSERT_EQ(RMW_RET_OK, rmw_deserialize(
+      &wire, rosidl_typesupport_cpp::get_message_type_support_handle<Plain>(), &plain));
   EXPECT_EQ(42u, plain.id);
   EXPECT_EQ("abc", plain.name);
   ASSERT_EQ(3u, plain.data.size());
